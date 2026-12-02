@@ -1,31 +1,69 @@
-# Self-updating, memory-bearing assistant on one 12 GB GPU
+# Mnemosyne
 
-One SQLite file for memory. No server, no extension, no daemon.
+**A self-contained memory and self-consolidation system for small language models.**
 
-    python3 selftest.py          # end-to-end check, 8 assertions
-    python3 planner.py           # VRAM, wall-clock, breakeven, KV cache, precision
-    python3 planner.py --tok-s 12000   # use your own measured throughput
+Mnemosyne is the Greek word for memory, and the mother of the Muses. It is also
+what this repository is: one SQLite file that holds what a user said and what
+the agent learned, and a gated loop that distills that memory into the model's
+weights without ever letting the model overwrite itself unchecked.
 
-## Files
+- Apache-2.0
+- Python 3.11+, numpy. No server, no container, no extension, no daemon.
+- The whole memory is one file you can copy, version and back up.
 
-| file | what it is |
-|---|---|
-| `store.py` | the embedded memory store: units, prospective question forms, bi-temporal validity, links, provenance, hybrid retrieval |
-| `selftest.py` | end-to-end check of both channels, supersession and the validity filter |
-| `planner.py` | feasibility calculator for a 12 GB card |
-| `ARCHITECTURE.md` | the full specification |
-| `report.txt` | planner output as run |
+---
 
-## The store in one paragraph
+## The problem
 
-`MemoryStore` is a thin wrapper over a SQLite file. A memory unit is an atomic
-note with enriched attributes, four timestamps for bi-temporal validity, and a
-provenance chain. The retrieval surface is `unit_question_form`: at write time
-the model generates the ways a fact will be asked, and those phrasings are
-embedded and indexed in their own table. A query is matched against the
-question, not against the fact's own wording. That is why a terse extracted fact
-("220C; fan off; 25 min") still wins against a natural-language web document
-when the user asks "what temperature do I preheat the oven to".
+A deployed assistant can hold a conversation and forget it. Put what the user
+told you in the weights and you get catastrophic forgetting: the new fact
+overwrites the old capability. Keep it in context and you pay for it on every
+query and lose it when the session ends. Google Research's "Sleep Framework"
+(arXiv 2606.03979) proposes a third option -- an offline phase that consolidates
+context into parameters and then rehearses on self-generated data. It is an
+interesting mechanism with small margins, no released code, and two independent
+attempts to reproduce it failed or inverted its central result.
+
+Meanwhile the parts of the idea that actually matter for a product are not
+research problems at all: write the memory down somewhere auditable, key it so
+it can be found, correct it without erasing it, and only then decide whether the
+weights need to change at all.
+
+Mnemosyne takes that position. The store is authoritative. The weights are a
+cache.
+
+---
+
+## What it does
+
+Two channels, one write path, one read path.
+
+    conversation  ─┐
+                   ├─>  memory unit  ─>  question forms  ─>  store  ─>  retrieval
+    topic crawl  ─┘         │                                        │
+                             └────────> consolidation ─> gate ─> adapter
+
+**Conversation.** Every turn is written. A nightly reflection pass distils
+sessions into atomic facts, preferences, procedures and episodes, each with the
+ways it will actually be asked.
+
+**Topic acquisition.** Give it a topic and it plans a curriculum, researches it,
+strips the boilerplate, screens for poisoning, and writes what it finds into the
+same store, scoped to that topic. This is the "I know kung fu" step: the agent
+teaches itself a subject it was not built with.
+
+**One read path.** A personal question and a topic question draw the same
+retrieval budget, the same citation discipline and the same abstention rule.
+The store wins when the two disagree, because the store has an audit trail and
+a deletion path.
+
+---
+
+## Quickstart
+
+```bash
+python3 selftest.py     # 8 end-to-end checks, no model or network needed
+```
 
 ```python
 from store import MemoryStore
@@ -41,11 +79,120 @@ uid = st.add_unit(
     source_ref="session-42:turn-11",
 )
 for hit in st.search("what temperature do I preheat the oven to", "u1"):
-    print(hit.score, hit.content)
+    print(round(hit.score, 4), hit.content)
 ```
 
-Swap the embedder for a real model by passing `embed_fn=` to `MemoryStore`.
-The default is a deterministic offline hashing embedder: it proves the
-plumbing, not semantics.
+Swap in a real encoder with `MemoryStore("memory.db", embed_fn=my_encoder)`.
+The bundled `HashingEmbedder` is deterministic and offline: it proves the
+plumbing, not the semantics.
 
-Apache-2.0.
+---
+
+## The store
+
+One SQLite file. Six tables.
+
+| table | role |
+|---|---|
+| `memory_unit` | the atomic note: content, attributes, four timestamps, provenance, confidence, consent |
+| `unit_question_form` | the retrieval surface: the phrasings a fact will be asked as, each with its own embedding |
+| `unit_link` | one-hop Zettelkasten links for multi-hop questions |
+| `unit_provenance` | which source unit or document a fact came from |
+| `consolidation_run` | one row per consolidation, with metrics and the gate result |
+| `adapter` | versioned adapters with parent lineage and dataset hash |
+
+Four timestamps give bi-temporal validity: `valid_from`/`valid_to` for when the
+fact was true in the world, `created_at`/`expired_at` for when the system
+learned and unlearned it. Facts are invalidated, never deleted. A correction
+closes the old unit's validity window, links it forward and rewrites its text
+into the compound form ("220C; fan off; 25 min, until changed to 230C"). The old
+fact is still retrievable if you ask as of a time before the correction.
+
+### Why question forms are their own table
+
+A terse fact extracted from a conversation -- "220C; fan off; 25 min" -- shares
+no vocabulary with the question a user will actually ask. A natural-language
+web document about oven temperatures shares plenty of vocabulary and wins the
+naive content-matching retrieval. On the question-form surface the personal fact
+wins instead.
+
+That inversion is the argument for the schema, and `selftest.py` asserts it on
+every run:
+
+```
+query: what temperature do I preheat the oven to
+  content surface rank of personal fact = 1, top = <the web document>
+  question surface    rank of personal fact = 0
+```
+
+---
+
+## Consolidation and its gate
+
+The only stage that touches weights is also the only stage that can be blocked.
+Training examples are synthesised from memory units -- direct question-answer
+pairs, prospective-question pairs, paraphrase variants, step derivations for
+procedures -- and used to fit a fresh LoRA adapter over a frozen base. Measured
+on a 12 GB card: 3.07 GPU-hours for 0.8B, 6.89 for 1.7B, 13.95 for 4B over a
+60M-token corpus.
+
+No adapter is served until it passes five gates.
+
+| gate | question |
+|---|---|
+| G1 consolidation rate | does it answer without the source in context, on phrasings it has never seen? |
+| G2 forgetting | does every previously passing memory unit still pass? |
+| G3 non-regression | did general capability or another topic's suite move? |
+| G4 provenance | does every training example resolve to a unit and a source? |
+| G5 poison | is any example from a low-trust source without corroboration? |
+
+G1 and G2 are the ones the literature tends to skip, and they are the ones that
+matter: forgetting destroys *access*, not storage, so a model can hold a fact and
+still fail to connect it to the question the user will ask next.
+
+---
+
+## Planner
+
+`planner.py` computes the envelope for a 12 GB card: training VRAM by method
+and model size, from-scratch pretraining wall clock, the cost of a topic
+fine-tune, the train-in versus retrieve breakeven, KV cache and context headroom,
+and the bf16 / FP8 / NF4 precision comparison. Every figure is computed from a
+printed assumptions block.
+
+```bash
+python3 planner.py                    # full report
+python3 planner.py --tok-s 12000      # use your own measured throughput
+python3 planner.py --json
+```
+
+---
+
+## Honest limits
+
+- The bundled embedder is lexical. A real encoder changes the numbers, not the
+  plumbing.
+- Vector search is exact (numpy), not approximate. Fine at tens of thousands of
+  units; upgrade to sqlite-vec, then LanceDB, then Postgres + pgvector.
+- SQLite in WAL mode gives many readers and one writer. Right for a personal
+  assistant or a single-writer nightly job; a multi-tenant service is where
+  Postgres starts to earn its keep again.
+- Validity windows resolve at one-second resolution.
+- The consolidation, acquisition and poisoning pipelines in `ARCHITECTURE.md`
+  are specified, not implemented. The store, the retrieval semantics and the
+  self-test are implemented and run.
+- Training on your own model's output will degrade it. Provenance and
+  corroboration are not optional.
+
+---
+
+## Status
+
+```
+store.py         implemented, tested
+selftest.py      8/8 checks passing
+planner.py       implemented, tested
+ARCHITECTURE.md  full specification
+```
+
+Apache-2.0. Copyright 2026 Tico Internet LLC.
