@@ -251,6 +251,8 @@ def main():
     strays = [f for f in os.listdir(HERE)
               if f.endswith((".db", ".db-wal", ".db-shm", ".npz")) or f.startswith("memory.db")]
     check("no database or adapter artefacts are left in the repo", not strays, f"strays={strays}")
+    scratch = [f for f in tracked if f.startswith("_") and f.endswith(".py")]
+    check("no scratch patch scripts are tracked", not scratch, f"scratch={scratch}")
     check("the working tree is clean",
           subprocess.run(["git", "status", "--porcelain"], cwd=HERE,
                          capture_output=True, text=True).stdout.strip() == "")
