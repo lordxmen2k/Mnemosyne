@@ -79,6 +79,9 @@ def training_vram(params, mode, layers=24, hidden=2048, rank=16, act_gb=None, ov
     elif mode == "QLoRA / NF4 base":
         A = adapter_params(layers, hidden, rank)
         w, gr, op = 0.5625 * params, 2 * A, 12 * A
+    elif mode == "LoRA / FP8 base":
+        A = adapter_params(layers, hidden, rank)
+        w, gr, op = 1 * params, 2 * A, 12 * A
     else:
         raise ValueError(mode)
     return {"weights": w / GB, "grads": gr / GB, "optimizer": op / GB,
@@ -107,7 +110,8 @@ def main():
     report = {}
     L, H = 24, 2048
     modes = ["full / fp32 AdamW", "full / 8-bit AdamW + fp32 master",
-             "full / 8-bit AdamW, no master", "LoRA / bf16 base", "QLoRA / NF4 base"]
+             "full / 8-bit AdamW, no master", "LoRA / bf16 base", "LoRA / FP8 base",
+             "QLoRA / NF4 base"]
 
     mem_rows = []
     for s in [0.6e9, 0.8e9, 1.7e9, 4e9, 9e9]:
@@ -210,6 +214,33 @@ def main():
     print()
     print("6. ONE STORE, TWO SOURCES: conversation and acquired knowledge share the path")
     print(table(unified_rows, ["quantity", "value", "note"]))
+    print()
+    print("7. PRECISION CHOICE: 4-bit buys memory, FP8 buys speed")
+    fp8_speedup = {0.5e9: 1.27, 1.5e9: 1.46, 3.0e9: 1.55}   # LLMQ Table 1, RTX 5060 Ti
+    prec_rows = []
+    for s in [0.8e9, 1.7e9, 4e9, 9e9]:
+        bf16 = training_vram(s, "LoRA / bf16 base", layers=L, hidden=H, a=a)["total"]
+        fp8 = training_vram(s, "LoRA / FP8 base", layers=L, hidden=H, a=a)["total"]
+        nf4 = training_vram(s, "QLoRA / NF4 base", layers=L, hidden=H, a=a)["total"]
+        ts_bf16 = tok_s(s)
+        ts_fp8 = ts_bf16 * log_interp(s, fp8_speedup)
+        ts_nf4 = ts_bf16
+        D = 60e6
+        prec_rows.append([f"{s/1e9:.1f}B",
+                          f"{bf16:.1f} {'OK' if bf16 <= 12 else 'no'}",
+                          f"{fp8:.1f} {'OK' if fp8 <= 12 else 'no'}",
+                          f"{nf4:.1f} {'OK' if nf4 <= 12 else 'no'}",
+                          fmt(D / ts_bf16 / 3600, 2), fmt(D / ts_fp8 / 3600, 2),
+                          fmt(D / ts_nf4 / 3600, 2)])
+    report["precision"] = prec_rows
+    print(table(prec_rows, ["base", "bf16 VRAM", "FP8 VRAM", "NF4 VRAM",
+                             "h @ bf16", "h @ FP8", "h @ NF4"]))
+    print("  hours to train 60M tokens; NF4 shows no speed gain because the 4-bit")
+    print("  weights are dequantised for the matmul. Checkpointing: naive recompute")
+    print("  costs ~33% extra FLOPs (measured ~30%), selective ~5%.")
+    print("  Long-context quality: FP8 -1.8%, BNB-nf4 -1.0% average, but 4-bit")
+    print("  degrades long-context retrieval far more (up to 59% on OneRuler),")
+    print("  and smaller models lose more. Verify with a RULER-style probe.")
     print()
     print("NOTE: KV cache assumes GQA with kv_dim = hidden/4; read config.json for exact values.")
 

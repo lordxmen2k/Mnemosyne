@@ -12,13 +12,13 @@ ASSUMPTIONS
   store_bytes_per_token: 17.0
 
 1. TRAINING MEMORY ON A 12 GB CARD
-params | full / fp32 AdamW | full / 8-bit AdamW + fp32 master | full / 8-bit AdamW, no master | LoRA / bf16 base | QLoRA / NF4 base
--------+-------------------+----------------------------------+-------------------------------+------------------+-----------------
-0.6B   | 12.6 GB no        | 9.3 GB OK                        | 7.1 GB OK                     | 4.9 GB OK        | 4.1 GB OK       
-0.8B   | 15.6 GB no        | 11.2 GB OK                       | 8.2 GB OK                     | 5.3 GB OK        | 4.2 GB OK       
-1.7B   | 29.0 GB no        | 19.5 GB no                       | 13.2 GB no                    | 6.9 GB OK        | 4.7 GB OK       
-4.0B   | 63.3 GB no        | 41.0 GB no                       | 26.1 GB no                    | 11.2 GB OK       | 5.9 GB OK       
-9.0B   | 137.8 GB no       | 87.5 GB no                       | 54.0 GB no                    | 20.5 GB no       | 8.5 GB OK       
+params | full / fp32 AdamW | full / 8-bit AdamW + fp32 master | full / 8-bit AdamW, no master | LoRA / bf16 base | LoRA / FP8 base | QLoRA / NF4 base
+-------+-------------------+----------------------------------+-------------------------------+------------------+-----------------+-----------------
+0.6B   | 12.6 GB no        | 9.3 GB OK                        | 7.1 GB OK                     | 4.9 GB OK        | 4.3 GB OK       | 4.1 GB OK       
+0.8B   | 15.6 GB no        | 11.2 GB OK                       | 8.2 GB OK                     | 5.3 GB OK        | 4.5 GB OK       | 4.2 GB OK       
+1.7B   | 29.0 GB no        | 19.5 GB no                       | 13.2 GB no                    | 6.9 GB OK        | 5.4 GB OK       | 4.7 GB OK       
+4.0B   | 63.3 GB no        | 41.0 GB no                       | 26.1 GB no                    | 11.2 GB OK       | 7.5 GB OK       | 5.9 GB OK       
+9.0B   | 137.8 GB no       | 87.5 GB no                       | 54.0 GB no                    | 20.5 GB no       | 12.2 GB no      | 8.5 GB OK       
 
 2. FROM-SCRATCH PRETRAINING WALL CLOCK ON THAT CARD
 params | token budget              | tokens | tok/s | GPU-hours | days 
@@ -70,5 +70,19 @@ nightly consolidation GPU-hours   | 0.037       | one adapter over every user
 store growth per year             | 26 GB       | raw text plus fp16 embeddings               
 store growth per user per year    | 26.6 MB     | 1000 users assumed                          
 retrieval cost per query          | 0.5k-2k tok | same budget for conversation and topic facts
+
+7. PRECISION CHOICE: 4-bit buys memory, FP8 buys speed
+base | bf16 VRAM | FP8 VRAM | NF4 VRAM | h @ bf16 | h @ FP8 | h @ NF4
+-----+-----------+----------+----------+----------+---------+--------
+0.8B | 5.3 OK    | 4.5 OK   | 4.2 OK   | 3.07     | 2.27    | 3.07   
+1.7B | 6.9 OK    | 5.4 OK   | 4.7 OK   | 6.89     | 4.67    | 6.89   
+4.0B | 11.2 OK   | 7.5 OK   | 5.9 OK   | 13.95    | 10.54   | 13.95  
+9.0B | 20.5 no   | 12.2 no  | 8.5 OK   | 21.78    | 25.72   | 21.78  
+  hours to train 60M tokens; NF4 shows no speed gain because the 4-bit
+  weights are dequantised for the matmul. Checkpointing: naive recompute
+  costs ~33% extra FLOPs (measured ~30%), selective ~5%.
+  Long-context quality: FP8 -1.8%, BNB-nf4 -1.0% average, but 4-bit
+  degrades long-context retrieval far more (up to 59% on OneRuler),
+  and smaller models lose more. Verify with a RULER-style probe.
 
 NOTE: KV cache assumes GQA with kv_dim = hidden/4; read config.json for exact values.
