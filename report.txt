@@ -1,0 +1,74 @@
+ASSUMPTIONS
+  vram_gb: 12.0
+  overhead_gb: 0.7
+  activation_reserve_gb: 3.0
+  measured_source: LLMQ (arXiv:2512.15306), single RTX 5060 Ti 16GB, BF16, Table 1
+  measured_tok_s: 0.5B -> 13,000 tok/s, 1.5B -> 3,900 tok/s, 3.0B -> 2,000 tok/s
+  twelve_gb_factor: 0.7
+  gpu_hour_usd: 0.9
+  electricity_usd_kwh: 0.17
+  gpu_draw_w: 200.0
+  input_usd_per_mtok: 3.0
+  store_bytes_per_token: 17.0
+
+1. TRAINING MEMORY ON A 12 GB CARD
+params | full / fp32 AdamW | full / 8-bit AdamW + fp32 master | full / 8-bit AdamW, no master | LoRA / bf16 base | QLoRA / NF4 base
+-------+-------------------+----------------------------------+-------------------------------+------------------+-----------------
+0.6B   | 12.6 GB no        | 9.3 GB OK                        | 7.1 GB OK                     | 4.9 GB OK        | 4.1 GB OK       
+0.8B   | 15.6 GB no        | 11.2 GB OK                       | 8.2 GB OK                     | 5.3 GB OK        | 4.2 GB OK       
+1.7B   | 29.0 GB no        | 19.5 GB no                       | 13.2 GB no                    | 6.9 GB OK        | 4.7 GB OK       
+4.0B   | 63.3 GB no        | 41.0 GB no                       | 26.1 GB no                    | 11.2 GB OK       | 5.9 GB OK       
+9.0B   | 137.8 GB no       | 87.5 GB no                       | 54.0 GB no                    | 20.5 GB no       | 8.5 GB OK       
+
+2. FROM-SCRATCH PRETRAINING WALL CLOCK ON THAT CARD
+params | token budget              | tokens | tok/s | GPU-hours | days 
+-------+---------------------------+--------+-------+-----------+------
+0.10B  | Chinchilla 20 tok/param   | 2.0B   | 5,181 | 107       | 4.5  
+0.10B  | overtrained 100 tok/param | 10.0B  | 5,181 | 536       | 22.3 
+0.50B  | Chinchilla 20 tok/param   | 10.0B  | 9,100 | 305       | 12.7 
+0.50B  | overtrained 100 tok/param | 50.0B  | 9,100 | 1,526     | 63.6 
+0.80B  | Chinchilla 20 tok/param   | 16.0B  | 5,437 | 817       | 34.1 
+0.80B  | overtrained 100 tok/param | 80.0B  | 5,437 | 4,087     | 170.3
+1.00B  | Chinchilla 20 tok/param   | 20.0B  | 4,257 | 1,305     | 54.4 
+1.00B  | overtrained 100 tok/param | 100.0B | 4,257 | 6,525     | 271.9
+
+3. TOPIC-ACQUISITION FINE TUNE (30M-token corpus, 2 epochs, LoRA)
+base | train tokens | tok/s | GPU-hours | VRAM      
+-----+--------------+-------+-----------+-----------
+0.6B | 60M          | 7,452 | 2.24      | 4.9 GB OK 
+0.8B | 60M          | 5,437 | 3.07      | 5.3 GB OK 
+1.7B | 60M          | 2,420 | 6.89      | 6.9 GB OK 
+4.0B | 60M          | 1,195 | 13.95     | 11.2 GB OK
+
+4. TRAIN-IN vs RETRIEVE BREAKEVEN (0.8B LoRA over 60M tokens)
+  one training run: 3.07 GPU-hours on the 12GB card
+ctx tokens/query | retrieval cost      | training cost basis     | one-off cost | queries to breakeven
+-----------------+---------------------+-------------------------+--------------+---------------------
+500              | USD 1.500 / 1k tok  | owned GPU (electricity) | USD 0.10     | 69                  
+500              | USD 1.500 / 1k tok  | rented GPU              | USD 2.76     | 1,839               
+1,000            | USD 3.000 / 1k tok  | owned GPU (electricity) | USD 0.10     | 35                  
+1,000            | USD 3.000 / 1k tok  | rented GPU              | USD 2.76     | 920                 
+2,000            | USD 6.000 / 1k tok  | owned GPU (electricity) | USD 0.10     | 17                  
+2,000            | USD 6.000 / 1k tok  | rented GPU              | USD 2.76     | 460                 
+4,000            | USD 12.000 / 1k tok | owned GPU (electricity) | USD 0.10     | 9                   
+4,000            | USD 12.000 / 1k tok | rented GPU              | USD 2.76     | 230                 
+
+5. SERVING: KV CACHE / TOTAL VRAM (bf16)
+model        | 2k ctx           | 8k ctx           | 32k ctx          | 128k ctx         
+-------------+------------------+------------------+------------------+------------------
+0.8B-class   | 0.1 / 1.7 GB OK  | 0.4 / 2.0 GB OK  | 1.8 / 3.4 GB OK  | 7.0 / 8.6 GB OK  
+1.7B-class   | 0.1 / 3.5 GB OK  | 0.4 / 3.8 GB OK  | 1.8 / 5.2 GB OK  | 7.0 / 10.4 GB OK 
+4B-class     | 0.2 / 8.2 GB OK  | 0.7 / 8.7 GB OK  | 2.8 / 10.8 GB OK | 11.2 / 19.2 GB no
+9B-class MoE | 0.3 / 18.3 GB no | 1.1 / 19.1 GB no | 4.5 / 22.5 GB no | 18.0 / 36.0 GB no
+
+6. ONE STORE, TWO SOURCES: conversation and acquired knowledge share the path
+quantity                          | value       | note                                        
+----------------------------------+-------------+---------------------------------------------
+daily ingested (all users)        | 4.5M tok    | conversation, same write path as topic facts
+durable facts extracted per night | 360k tok    | one reflection pass, both channels          
+nightly consolidation GPU-hours   | 0.037       | one adapter over every user                 
+store growth per year             | 26 GB       | raw text plus fp16 embeddings               
+store growth per user per year    | 26.6 MB     | 1000 users assumed                          
+retrieval cost per query          | 0.5k-2k tok | same budget for conversation and topic facts
+
+NOTE: KV cache assumes GQA with kv_dim = hidden/4; read config.json for exact values.
