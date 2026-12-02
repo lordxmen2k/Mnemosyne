@@ -266,7 +266,7 @@ store.py               implemented, 17/17 self-test checks passing
 pipeline.py            implemented, covered by the self-test and the walkthrough
 example_gated_loop.py  implemented, 15/15 checks passing
 selftest.py            19/19 checks passing
-verify.py              34/34 verification checks passing
+verify.py              35/35 verification checks passing
 planner.py             implemented, tested
 ARCHITECTURE.md        full specification
 WALKTHROUGH.md         guided tour of the whole system
