@@ -32,4 +32,4 @@ Issues = "https://github.com/lordxmen2k/Mnemosyne/issues"
 mnemosyne-selftest = "selftest:main"
 
 [tool.setuptools]
-py-modules = ["store", "selftest", "planner"]
+py-modules = ["store", "pipeline", "local_agent", "train_adapter", "selftest", "planner", "verify", "bench_index"]

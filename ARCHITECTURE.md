@@ -175,6 +175,31 @@ an invalidated unit's `content` is rewritten into the compound form
 
 ### 3.2 The three fields that do the work
 
+#### What the question-form surface is worth, and when
+
+The question-form surface is not a general improvement to retrieval. It is
+coverage for vocabulary a fact does not use, and it is paid for in write-time
+embeddings, an LLM call per fact, and a larger index to search. Whether it
+pays is a measurement, not a design decision, and `bench_index.py` makes that
+measurement directly. Three corpora, the same facts and the same questions,
+differing only in whether the stored wording covers the words the questions
+use:
+
+| corpus | content MRR | forms MRR | delta |
+|---|---|---|---|
+| A: wording does not cover the questions | 0.761 | 1.000 | +0.239 |
+| B: wording does cover the questions | 0.854 | 1.000 | +0.146 |
+| C: forms that only restate the content | 0.854 | 0.828 | **-0.026** |
+
+Corpus C is the important one. When the fact is already written in the words
+the user uses, and the forms merely restate it, the extra vectors add no
+vocabulary and dilute the candidate space, and the forms surface is measurably
+WORSE. That is the case a semantic encoder plus self-describing facts lands
+in, and it is why this surface has to be measured per corpus and per encoder
+rather than assumed. The bundled demonstration uses a lexical encoder, so its
+numbers are a property of that encoder, not a general result.
+
+
 **`unit_question_form` rows** are what make recall work. At write time the
 model generates the ways this fact will actually be asked: direct,
 first-person, implicit, counterfactual, paraphrase. These are embedded and

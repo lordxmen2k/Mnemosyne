@@ -23,6 +23,7 @@ weights without ever letting the model overwrite itself unchecked.
 | `selftest.py` | end-to-end check of the store and the read path: both channels, supersession, validity, provenance, guards |
 | `verify.py` | verification harness: runs every program, checks determinism, promotion isolation, rollback and repository hygiene |
 | `planner.py` | feasibility calculator for a 12 GB card |
+| `bench_index.py` | measures the retrieval surfaces (content vs question forms vs both) on your corpus with your encoder |
 | `local_agent.py` | the conversational runner: short-term context plus long-term memory, over a local model endpoint |
 | `train_adapter.py` | the production LoRA path: fits an adapter on the corpus a consolidation produced |
 | `ARCHITECTURE.md` | the full specification |
@@ -219,6 +220,20 @@ untouched. Fifteen checks pass, including a finite-difference check on the
 training gradient, because a silently wrong gradient trains an inverted model
 and still produces a plausible loss curve.
 
+## Measuring it before you ship it
+
+    python3 bench_index.py --demo
+    python3 bench_index.py --facts facts.jsonl --queries queries.jsonl --model BAAI/bge-large-en-v1.5
+
+Indexing a fact by the questions it will be asked as is not a general
+improvement. It is coverage for vocabulary the fact does not use. Against a
+corpus whose facts are already written in the words the users use, and whose
+forms merely restate the content, it measures WORSE than content indexing
+(-0.026 MRR in the bundled demonstration) because the extra vectors dilute the
+candidate space. Measure it on your corpus with your encoder before you ship
+it. The demonstration runs three corpora that differ only in that property,
+and prints the numbers.
+
 ## Running it locally
 
     python3 local_agent.py chat --base-url http://127.0.0.1:8080/v1 --model Qwen3.1-4B
@@ -251,7 +266,7 @@ store.py               implemented, 17/17 self-test checks passing
 pipeline.py            implemented, covered by the self-test and the walkthrough
 example_gated_loop.py  implemented, 15/15 checks passing
 selftest.py            19/19 checks passing
-verify.py              31/31 verification checks passing
+verify.py              34/34 verification checks passing
 planner.py             implemented, tested
 ARCHITECTURE.md        full specification
 WALKTHROUGH.md         guided tour of the whole system

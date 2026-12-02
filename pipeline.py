@@ -286,6 +286,11 @@ class ProjectionAdapter:
         r, D = self.rank, self.dim
         unit_index = {u: i for i, u in enumerate(keys.unit_ids)}
         Q = np.stack([self.embedder(e.question) for e in examples]).astype(np.float64)
+        if Q.shape[1] != self.dim:
+            raise ValueError(
+                f"encoder dimension {Q.shape[1]} does not match Config.dim {self.dim}. "
+                f"Set Config.dim to the encoder's dimension (bge-large is 1024, "
+                f"bge-base is 768, the bundled hashing encoder is 256).")
         tgt = np.array([unit_index[e.unit_id] for e in examples], dtype=np.int64)
 
         Ap = rng.normal(0, 0.02, (r, D)).astype(np.float64)

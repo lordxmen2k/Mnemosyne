@@ -20,10 +20,12 @@ Apache-2.0.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -211,6 +213,35 @@ class HashingEmbedder:
         return v / n if n > 0 else v
 
 
+class AsyncEmbedder:
+    """Wraps an async embed function as a synchronous callable.
+
+    An application that already has an async embedding client can hand it
+    over directly:
+
+        store = MemoryStore("memory.db", embed_fn=AsyncEmbedder(llm.embed))
+
+    The coroutine runs on a private event loop in a worker thread, so the
+    store and the pipeline stay synchronous and no event loop is blocked.
+    """
+
+    def __init__(self, coro_fn):
+        self.coro_fn = coro_fn
+        self._loop = None
+        self._thread = None
+
+    def _ensure(self):
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+            self._thread.start()
+
+    def __call__(self, text: str) -> np.ndarray:
+        self._ensure()
+        fut = asyncio.run_coroutine_threadsafe(self.coro_fn(text), self._loop)
+        return np.asarray(fut.result())
+
+
 class MemoryStore:
     def __init__(self, path: str = "memory.db", embed_fn: Callable[[str], np.ndarray] | None = None):
         self.path = path
@@ -219,6 +250,8 @@ class MemoryStore:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self.embed = embed_fn or HashingEmbedder()
+        # the encoder dimension is a property of the encoder, not a setting
+        self.embed_dim = int(np.asarray(self.embed("dimension probe")).shape[0])
 
     # ---------- writes ----------
     def add_unit(self, *, user_id: str, content: str, kind: str = "fact",

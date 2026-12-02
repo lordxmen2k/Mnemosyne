@@ -231,6 +231,19 @@ def main():
 
     print()
     print("=" * 78)
+    print("6. INDEX BENCHMARK")
+    print("=" * 78)
+    rc, out = run(["bench_index.py", "--demo"])
+    deltas = [float(x) for x in re.findall(r"delta ([+-][0-9.]+)", out)]
+    check("the index benchmark runs", rc == 0 and len(deltas) == 3,
+          f"deltas={deltas}")
+    check("forms beat content when the wording does not cover the questions",
+          bool(deltas) and deltas[0] > 0, f"delta={deltas[0] if deltas else None}")
+    check("forms lose to content when they only restate it",
+          len(deltas) == 3 and deltas[2] < 0, f"delta={deltas[2] if len(deltas) == 3 else None}")
+
+    print()
+    print("=" * 78)
     print("4. REPOSITORY HYGIENE")
     print("=" * 78)
     tracked = subprocess.run(["git", "ls-files"], cwd=HERE,
@@ -254,7 +267,7 @@ def main():
     check("the documented file list matches what is on disk",
           all(f in tracked for f in ("store.py", "pipeline.py", "example_gated_loop.py",
                                      "selftest.py", "planner.py", "verify.py",
-                                     "local_agent.py", "train_adapter.py",
+                                     "local_agent.py", "train_adapter.py", "bench_index.py",
                                      "ARCHITECTURE.md", "WALKTHROUGH.md",
                                      "README.md", "LOCAL.md")))
 
