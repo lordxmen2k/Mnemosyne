@@ -66,7 +66,8 @@ create table memory_unit (
   scope             text        not null default 'user',   -- 'user' | 'topic:<slug>'
   kind              unit_kind   not null,
   content           text        not null,                  -- canonical statement
-  question_forms    jsonb       not null default '[]',     -- prospective query forms
+  -- prospective query forms live in unit_question_form: own table, own
+  -- embeddings, own vector index. See section 3.2.
   keywords          text[]      not null default '{}',
   tags              text[]      not null default '{}',
   contextual_desc   text,                                 -- enriched description
@@ -89,8 +90,22 @@ create table memory_unit (
 
 create index on memory_unit using hnsw (embedding vector_cosine_ops);
 create index on memory_unit (user_id, scope, valid_to);
-create index on memory_unit using gin (question_forms);
 create index on memory_unit using gin (keywords);
+
+-- The retrieval surface. A user query is matched against the QUESTION a fact
+-- will be asked as, not against the fact's own wording, so these rows need
+-- their own embeddings and their own vector index. Storing them as a JSONB
+-- array on the unit would make them invisible to ANN search.
+create table unit_question_form (
+  unit_id   uuid references memory_unit(id) on delete cascade,
+  form      text not null,
+  kind      text not null default 'paraphrase',   -- direct|first_person|implicit|counterfactual|paraphrase
+  embedding vector(1024),
+  hit_count int  not null default 0,              -- which phrasing actually surfaced the fact
+  primary key (unit_id, form)
+);
+create index on unit_question_form using hnsw (embedding vector_cosine_ops);
+create index on unit_question_form (unit_id);
 
 create table unit_link (            -- Zettelkasten-style links for multi-hop
   src        uuid references memory_unit(id) on delete cascade,
@@ -139,10 +154,10 @@ manager") [11].
 
 ### 3.1 The three fields that do the work
 
-**`question_forms`** is the field that makes recall work. At write time the
+**`unit_question_form` rows** are what make recall work. At write time the
 model generates the ways this fact will actually be asked: direct, first-person,
-implicit, counterfactual, paraphrase. These are embedded and indexed, and they
-are the training targets in section 6. LongMemEval's own analysis found that
+implicit, counterfactual, paraphrase. These are embedded and indexed in their own
+table, and they are the training targets in section 6. LongMemEval's own analysis found that
 using extracted user facts as retrieval keys rather than raw memory values
 improves recall@k by 9.4% and downstream answer accuracy by 5.4% [38]. Cortex
 does the stronger version, generating prospective queries to anticipate how
@@ -162,6 +177,46 @@ revised facts, a simple `valid_from` column beat the learned method and cost
 less [3].
 
 ---
+
+### 3.2 Storage operations
+
+**Why Postgres and not a dedicated vector service.** The decisive property is
+that vectors and rows live in one database, so a vector query joins against
+your tables and runs in the same transaction [3]. The validity filter, the
+user scope, the consent check and the ANN search are one statement, with no
+window between "search" and "check permissions", and no second store to keep
+consistent.
+
+**Filtered ANN recall is the thing to tune.** Every query here is filtered by
+user, scope and validity, which is exactly the case where approximate indexes
+lose recall. pgvector 0.8.0 added iterative index scans
+(`hnsw.iterative_scan`) to prevent over-filtering, and in a vendor
+comparison a query filtered to 1% of rows returned 0.924 recall for pgvector's
+HNSW against 0.981 for a dedicated managed engine [3]. Turn iterative scans on
+and measure recall on your own query mix; do not assume the default.
+
+**Index memory.** The HNSW index runs 1.2x to over 5x the raw dataset size,
+and a half-precision (`halfvec`) index is half that: 2.0 GB against 4.1 GB
+for one million 768-dimension vectors [3]. Index build needs
+`maintenance_work_mem`; past that point build throughput falls by more than
+10x [3].
+
+**Lock the embedding model early.** Both the unit embedding and the question
+form embedding depend on it. Changing embedding models means re-embedding the
+entire store and the entire question-form table, and the question forms are
+the retrieval surface, so this is the most expensive migration in the system.
+
+**The store is the single point of failure.** If it is lost, the memory is
+lost, even though the weights still contain facts that cannot be enumerated,
+audited or deleted. Back it up on the same schedule you back up user data.
+
+**Scaling down.** For a single-user or desktop deployment, the same logical
+schema on SQLite plus sqlite-vec plus FTS5 is strictly simpler and removes the
+server entirely. sqlite-vec does exact flat scans rather than an ANN graph, so
+query latency grows linearly with collection size, which is acceptable at
+personal scale [4]. Use a dedicated vector service only when you have passed
+the point where filtered HNSW recall or index memory becomes the binding
+constraint.
 
 ## 4. Write path
 
