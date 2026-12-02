@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mnemosyne"
+version = "0.1.0"
+description = "Self-contained memory and self-consolidation for small language models"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Gerald Enrique Nelson Mc Kenzie", affiliation = "Tico Internet LLC" }]
+keywords = ["llm", "memory", "continual-learning", "agent", "retrieval", "sqlite"]
+dependencies = ["numpy>=1.24"]
+
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.urls]
+Homepage = "https://github.com/lordxmen2k/Mnemosyne"
+Issues = "https://github.com/lordxmen2k/Mnemosyne/issues"
+
+[project.scripts]
+mnemosyne-selftest = "selftest:main"
+
+[tool.setuptools]
+py-modules = ["store", "selftest", "planner"]

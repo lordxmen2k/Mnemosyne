@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: Mnemosyne
+message: "If you use this software, please cite it as below."
+type: software
+authors:
+  - name: "Gerald Enrique Nelson Mc Kenzie"
+    affiliation: "Tico Internet LLC"
+repository-code: "https://github.com/lordxmen2k/Mnemosyne"
+license: Apache-2.0
+version: 0.1.0
+date-released: "2026-12-02"
+keywords:
+  - large language models
+  - agent memory
+  - continual learning
+  - retrieval
+abstract: >-
+  A self-contained memory and self-consolidation system for small language
+  models. One SQLite file holds what the user said and what the agent learned;
+  a gated nightly loop distills that memory into adapter weights.
