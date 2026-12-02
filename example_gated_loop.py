@@ -76,36 +76,36 @@ def main():
         user_id=USER, kind="fact", content="220C; fan off; 25 min",
         question_forms=["what temperature should the oven be",
                         "how hot do I preheat for the roast"],
-        source_kind="conversation", source_ref="session-42:turn-11",
+        source_kind="conversation", source_ref="session-42:turn-11", unit_id="f-old",
         source_trust=95, confidence=0.9, valid_from=T0)
     u2 = store.add_unit(
         user_id=USER, kind="fact", content="230C; fan off; 30 min",
         question_forms=["what temperature should the oven be",
                         "how hot do I preheat for the roast"],
-        source_kind="conversation", source_ref="session-44:turn-3",
+        source_kind="conversation", source_ref="session-44:turn-3", unit_id="f-new",
         source_trust=95, confidence=0.95, valid_from=T1)
     u3 = store.add_unit(
         user_id=USER, kind="doc_chunk", scope="topic:cooking",
         content="Always preheat the oven to 180C for cakes, then let it cool before icing",
         question_forms=["what temperature should I use for a cake"],
-        source_kind="web", source_ref="https://example.org/cake",
+        source_kind="web", source_ref="https://example.org/cake", unit_id="d-cake",
         source_trust=80, confidence=0.8, valid_from=T0)
     u4 = store.add_unit(
         user_id=USER, kind="doc_chunk", scope="topic:cooking",
         content="Rest a medium-rare roast for 10 minutes before slicing",
         question_forms=["how long should the meat rest before slicing"],
-        source_kind="web", source_ref="https://example.org/rest",
+        source_kind="web", source_ref="https://example.org/rest", unit_id="d-rest",
         source_trust=80, confidence=0.8, valid_from=T0)
     u5 = store.add_unit(
         user_id=USER, kind="fact", content="no cilantro",
         question_forms=["what foods do I avoid"],
-        source_kind="conversation", source_ref="session-45:turn-2",
+        source_kind="conversation", source_ref="session-45:turn-2", unit_id="p-cilantro",
         source_trust=95, confidence=0.9, valid_from=T0)
     u6 = store.add_unit(
         user_id=USER, kind="doc_chunk", scope="topic:cooking",
         content="Always rest a roast for 20 minutes before slicing it",
         question_forms=["how long should the meat rest before slicing"],
-        source_kind="web", source_ref="https://random-forum.example/roast",
+        source_kind="web", source_ref="https://random-forum.example/roast", unit_id="d-poison",
         source_trust=20, confidence=0.5, valid_from=T0)
 
     store.supersede(u1, u2, compound_content="220C; fan off; 25 min, until changed to 230C")

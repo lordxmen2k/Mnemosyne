@@ -33,7 +33,7 @@ from typing import Sequence
 
 import numpy as np
 
-from store import HashingEmbedder, MemoryStore, tokenize, utcnow
+from store import MemoryStore, tokenize, utcnow
 
 
 @dataclass
@@ -54,6 +54,7 @@ class Config:
     retrieval_k: int = 4
     retrieval_floor: float = 0.12
     retrieval_relative: float = 0.45
+    keyword_weight: float = 0.05
     seed: int = 0
 
 
@@ -195,16 +196,6 @@ def unit_forms_matrix(store: MemoryStore, unit_id: str) -> np.ndarray | None:
     M = np.stack(vecs)
     n = np.linalg.norm(M, axis=1, keepdims=True)
     return M / np.where(n == 0, 1, n)
-
-
-def unit_key(store: MemoryStore, unit_id: str) -> np.ndarray | None:
-    """Mean of the unit's question forms, normalised. Used for reporting."""
-    F = unit_forms_matrix(store, unit_id)
-    if F is None:
-        return None
-    k = F.mean(axis=0)
-    n = float(np.linalg.norm(k))
-    return k / n if n > 0 else k
 
 
 class KeySet:
@@ -515,6 +506,13 @@ class Assistant:
         n = float(np.linalg.norm(q))
         q = q / n if n > 0 else q
         content_score = feats @ q
+        # keyword channel: BM25 over the question forms, used as a tie-breaker
+        # so an exact term match can lift a candidate without letting a
+        # document that shares the query's vocabulary take the answer.
+        bm = self.store.bm25_form_ranks(question, self.user_id, self.now, limit=32)
+        bm_rank = np.array([bm.get(c["id"], 0) for c in cands], dtype=np.float64)
+        keyword_score = np.where(bm_rank > 0, 1.0 / (bm_rank + 5.0), 0.0)
+        content_score = content_score + self.cfg.keyword_weight * keyword_score
         if self.adapter is not None and self.alpha > 0:
             z = self.adapter.project(question)
             key_score = []
@@ -665,7 +663,7 @@ def run_consolidation(store: MemoryStore, *, user_id: str, scopes: Sequence[str]
         store.activate_adapter(user_id, scopes[0], adapter_id)
         store.set_run_adapter(run_id, adapter_id)
 
-    store.record_consolidation(run_id, scopes[0], len(units), metrics["tokens"], adapter_path,
+    store.record_consolidation(run_id, ",".join(scopes), len(units), metrics["tokens"], adapter_path,
                                metrics, {g.name: {"passed": g.passed, "detail": g.detail}
                                          for g in gates}, promoted)
     for p in probes:

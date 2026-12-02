@@ -245,6 +245,23 @@ consolidated model beats the floor on the probes.
 
 ---
 
+## Verification
+
+    python3 verify.py
+
+The walkthrough above is one program. The harness runs all of them and checks
+the properties no single program can check on its own:
+
+* two runs of the walkthrough produce byte-identical output, so every number
+  above is reproducible rather than a lucky run;
+* re-consolidating an unchanged store reproduces the dataset hash, so the same
+  corpus always produces the same adapter;
+* a consolidation that fixes a real failure is promoted; a consolidation that
+  adds nothing is refused by G1 and registers no adapter;
+* a blocked run leaves the serving adapter untouched;
+* rollback returns the scope to the parent;
+* no database or adapter artefact is left in the repository.
+
 ## What this example does not show
 
 Being explicit about the miniature's limits matters more than the numbers.

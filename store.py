@@ -22,11 +22,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import sqlite3
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Sequence
 
@@ -145,10 +144,6 @@ create table if not exists adapter_activation (
   created_at  text not null default (datetime('now'))
 );
 
-create virtual table if not exists unit_fts using fts5(
-  unit_id UNINDEXED, content, keywords, tags, contextual_desc,
-  tokenize='porter unicode61');
-
 create virtual table if not exists question_fts using fts5(
   unit_id UNINDEXED, form,
   tokenize='porter unicode61');
@@ -205,26 +200,6 @@ class HashingEmbedder:
         return v / n if n > 0 else v
 
 
-@dataclass
-class Hit:
-    unit_id: str
-    kind: str
-    content: str
-    scope: str
-    valid_from: str
-    valid_to: str | None
-    source_kind: str
-    source_ref: str | None
-    score: float
-    fts_rank: int | None = None
-    vec_rank: int | None = None
-    matched_form: str | None = None
-
-    def as_row(self) -> tuple:
-        return (self.unit_id, self.kind, self.content[:70], self.scope,
-                f"{self.score:.4f}", self.fts_rank, self.vec_rank)
-
-
 class MemoryStore:
     def __init__(self, path: str = "memory.db", embed_fn: Callable[[str], np.ndarray] | None = None):
         self.path = path
@@ -258,9 +233,6 @@ class MemoryStore:
              contextual_desc, source_kind, source_ref, source_trust, vf, now,
              confidence, sensitivity, consent_state, corroborations,
              emb.astype(np.float32).tobytes(), int(emb.shape[0])))
-        self.conn.execute(
-            "insert into unit_fts(unit_id,content,keywords,tags,contextual_desc) values (?,?,?,?,?)",
-            (uid, content, " ".join(keywords), " ".join(tags), contextual_desc or ""))
         for form in question_forms:
             self._add_form(uid, form)
         for src_unit, role, ref in provenance:
@@ -309,18 +281,24 @@ class MemoryStore:
         now = utcnow()
         new_valid_from = row["valid_from"]
         old = self.conn.execute(
-            "select content from memory_unit where id=?", (old_id,)).fetchone()
+            "select content, valid_from, superseded_by from memory_unit where id=?",
+            (old_id,)).fetchone()
+        if old is None:
+            raise KeyError(f"unit {old_id} not found")
+        if old["valid_from"] and new_valid_from < old["valid_from"]:
+            raise ValueError(
+                f"replacement becomes valid at {new_valid_from}, before the unit it "
+                f"supersedes became valid at {old['valid_from']}; that would open a "
+                f"backwards validity window")
+        if old["superseded_by"] is not None:
+            raise ValueError(
+                f"unit {old_id} is already superseded by {old['superseded_by']}")
         new_content = compound_content or old["content"]
         self.conn.execute(
             """update memory_unit
                set valid_to=?, expired_at=?, superseded_by=?, content=?
                where id=?""",
             (new_valid_from, now, new_id, new_content, old_id))
-        self._fts_delete("unit_fts", old_id)
-        self.conn.execute(
-            "insert into unit_fts(unit_id,content,keywords,tags,contextual_desc) "
-            "select id,content,keywords,tags,coalesce(contextual_desc,'') "
-            "from memory_unit where id=?", (old_id,))
         self.conn.execute(
             "insert or ignore into unit_provenance(unit_id,src_unit,role,ref) values (?,?,?,?)",
             (new_id, old_id, "supersedes", ""))
@@ -328,117 +306,37 @@ class MemoryStore:
 
     # ---------- reads ----------
     def _fts_match(self, q: str) -> str:
-        toks = tokenize(q)
+        toks = [t for t in tokenize(q) if t not in STOPWORDS]
         if not toks:
             return ""
         return " OR ".join('"' + t.replace('"', '""') + '"' for t in toks)
 
-    def _fts_hits(self, q: str, user_id: str, now: str, limit: int) -> dict[str, int]:
-        match = self._fts_match(q)
+    def bm25_form_ranks(self, query: str, user_id: str, now: str | None = None,
+                        limit: int = 32) -> dict[str, int]:
+        """Keyword ranks over the question forms, best first.
+
+        This is the store's keyword channel. It searches the FORMS, not the
+        content: a terse fact's own wording is not the text a user queries
+        with, and matching content would hand the answer to whichever
+        document happens to share the query's vocabulary.
+        """
+        now = now or utcnow()
+        match = self._fts_match(query)
         if not match:
             return {}
-        out: dict[str, int] = {}
-        for table in ("question_fts", "unit_fts"):
-            try:
-                rows = self.conn.execute(
-                    f"""select {table}.unit_id as uid, bm25({table}) as score
-                        from {table} join memory_unit u on u.id = {table}.unit_id
-                        where {table} match ?
-                          and u.user_id=? and u.consent_state='granted'
-                          and u.valid_from <= ?
-                          and (u.valid_to is null or u.valid_to > ?)
-                        order by score limit ?""",
-                    (match, user_id, now, now, limit)).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-            for i, r in enumerate(rows):
-                if r["uid"] not in out:
-                    out[r["uid"]] = i + 1
-        return out
-
-    def _vec_hits(self, q: str, user_id: str, now: str, limit: int,
-                  target: str, min_sim: float = 0.10) -> tuple[dict[str, int], dict[str, str]]:
-        qv = self.embed(q)
-        if target == "content":
+        try:
             rows = self.conn.execute(
-                """select id as uid, embedding, dim from memory_unit
-                   where user_id=? and consent_state='granted'
-                     and valid_from <= ?
-                     and (valid_to is null or valid_to > ?) and embedding is not null""",
-                (user_id, now, now)).fetchall()
-            forms: dict[str, str] = {}
-        else:
-            rows = self.conn.execute(
-                """select q.unit_id as uid, q.embedding as embedding, q.dim as dim
-                   from unit_question_form q join memory_unit u on u.id=q.unit_id
-                   where u.user_id=? and u.consent_state='granted'
+                """select question_fts.unit_id as uid, bm25(question_fts) as score
+                   from question_fts join memory_unit u on u.id = question_fts.unit_id
+                   where question_fts match ?
+                     and u.user_id=? and u.consent_state='granted'
                      and u.valid_from <= ?
-                     and (u.valid_to is null or u.valid_to > ?) and q.embedding is not null""",
-                (user_id, now, now)).fetchall()
-            forms = {r["uid"]: r["form"] for r in self.conn.execute(
-                """select q.unit_id as uid, q.form as form from unit_question_form q
-                   join memory_unit u on u.id=q.unit_id
-                   where u.user_id=? and u.consent_state='granted'
-                     and u.valid_from <= ?
-                     and (u.valid_to is null or u.valid_to > ?)""",
-                (user_id, now, now)).fetchall()}
-        if not rows:
-            return {}, forms
-        mat = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-        sims = mat @ qv
-        # A similarity floor: without it every unit in scope gets a rank, and
-        # units that share no vocabulary with the query still enter the results.
-        keep = np.where(sims >= min_sim)[0]
-        if keep.size == 0:
-            return {}, forms
-        order = keep[np.argsort(-sims[keep])][:limit]
-        return ({rows[int(i)]["uid"]: rank + 1 for rank, i in enumerate(order)}, forms)
-
-    def search(self, query: str, user_id: str, k: int = 8, *, now: str | None = None,
-               target: str = "question", scope: str | None = None,
-               personal_prior: float = 1.15) -> list[Hit]:
-        """target='question' retrieves against the prospective question forms
-        (the designed path). target='content' retrieves against the fact text
-        (the naive path, kept for comparison).
-
-        personal_prior is a multiplicative tie-breaker in favour of a personal
-        fact over an acquired document, because a user's own statement outranks
-        a web page that happens to share vocabulary with the query. It is
-        multiplicative on purpose: an additive bonus larger than a single RRF
-        contribution swamps the ranking signal instead of breaking a tie."""
-        now = now or utcnow()
-        fts = self._fts_hits(query, user_id, now, k * 4)
-        vec, forms = self._vec_hits(query, user_id, now, k * 4, target)
-        fused: dict[str, float] = {}
-        for ranks in (fts, vec):
-            for uid, rank in ranks.items():
-                fused[uid] = fused.get(uid, 0.0) + 1.0 / (60 + rank)
-        if fused:
-            scopes = dict(self.conn.execute(
-                "select id, scope from memory_unit where id in (%s)" %
-                ",".join("?" * len(fused)), list(fused)).fetchall())
-            for uid in fused:
-                if scopes.get(uid) == "user":
-                    fused[uid] *= personal_prior
-        if scope:
-            allowed = {r["id"] for r in self.conn.execute(
-                "select id from memory_unit where user_id=? and scope=?", (user_id, scope))}
-            fused = {u: s for u, s in fused.items() if u in allowed}
-        hits: list[Hit] = []
-        for uid, score in sorted(fused.items(), key=lambda kv: -kv[1])[:k]:
-            r = self.conn.execute("select * from memory_unit where id=?", (uid,)).fetchone()
-            hits.append(Hit(
-                unit_id=uid, kind=r["kind"], content=r["content"], scope=r["scope"],
-                valid_from=r["valid_from"], valid_to=r["valid_to"],
-                source_kind=r["source_kind"], source_ref=r["source_ref"],
-                score=score, fts_rank=fts.get(uid), vec_rank=vec.get(uid),
-                matched_form=forms.get(uid)))
-        for h in hits:
-            self.conn.execute(
-                "update memory_unit set access_count=access_count+1, last_accessed=? where id=?",
-                (now, h.unit_id))
-        self.conn.commit()
-        return hits
+                     and (u.valid_to is null or u.valid_to > ?)
+                   order by score limit ?""",
+                (match, user_id, now, now, limit)).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {r["uid"]: i + 1 for i, r in enumerate(rows)}
 
     def hit_form(self, unit_id: str, form: str) -> None:
         self.conn.execute(
@@ -463,6 +361,10 @@ class MemoryStore:
                                 (user_id,)),
             "superseded": q("""select count(*) from memory_unit where user_id=? and superseded_by is not null""",
                              (user_id,)),
+            "units_without_forms": q(
+                """select count(*) from memory_unit u where u.user_id=?
+                   and not exists (select 1 from unit_question_form f where f.unit_id=u.id)""",
+                (user_id,)),
             "links": q("""select count(*) from unit_link l join memory_unit u on u.id=l.src
                            where u.user_id=?""", (user_id,)),
             "bytes": self.conn.execute("pragma page_count").fetchone()[0] * 4096,
@@ -504,6 +406,11 @@ class MemoryStore:
             (aid, path, base_model, parent_id, dataset_hash, utcnow()))
         self.conn.commit()
         return aid
+
+    def get_adapter_hash(self, adapter_id: str) -> str | None:
+        row = self.conn.execute(
+            "select dataset_hash from adapter where id=?", (adapter_id,)).fetchone()
+        return row["dataset_hash"] if row else None
 
     def set_run_adapter(self, run_id: str, adapter_id: str) -> None:
         self.conn.execute("update consolidation_run set adapter_id=? where id=?", (adapter_id, run_id))

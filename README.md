@@ -20,7 +20,8 @@ weights without ever letting the model overwrite itself unchecked.
 | `store.py` | the embedded memory store: units, prospective question forms, bi-temporal validity, links, provenance, probes, adapters, hybrid retrieval |
 | `pipeline.py` | the gated consolidation loop: selection, distillation, adapter training, five gates, promotion, lineage, rollback |
 | `example_gated_loop.py` | the whole system end to end, narrated stage by stage |
-| `selftest.py` | end-to-end check of both channels, supersession and the validity filter |
+| `selftest.py` | end-to-end check of the store and the read path: both channels, supersession, validity, provenance, guards |
+| `verify.py` | verification harness: runs every program, checks determinism, promotion isolation, rollback and repository hygiene |
 | `planner.py` | feasibility calculator for a 12 GB card |
 | `ARCHITECTURE.md` | the full specification |
 | `WALKTHROUGH.md` | the guided tour, with every number produced by running the example |
@@ -216,13 +217,22 @@ untouched. Fifteen checks pass, including a finite-difference check on the
 training gradient, because a silently wrong gradient trains an inverted model
 and still produces a plausible loss curve.
 
+## Verification
+
+    python3 verify.py
+
+Twenty-four checks over the whole repository: every program runs and passes, two runs of the walkthrough produce byte-identical output, a consolidation that fixes a real failure is promoted, a consolidation that adds nothing is refused by G1, a loosened filter is blocked and leaves the serving adapter untouched, rollback returns to the parent, and the repository has no stray database or adapter artefacts.
+
+The self-test covers the store and the read path directly, including the integrity guards: a superseded unit is excluded from retrieval but still retrievable at a timestamp before the correction, a unit with no question forms is unreachable and reported, another user's unit never appears, a unit without consent is never served, a future-dated unit is not live, and supersede() refuses both a backwards validity window and double supersession.
+
 ## Status
 
 ```
-store.py               implemented, tested
-pipeline.py            implemented, tested
+store.py               implemented, 17/17 self-test checks passing
+pipeline.py            implemented, covered by the self-test and the walkthrough
 example_gated_loop.py  implemented, 15/15 checks passing
-selftest.py            8/8 checks passing
+selftest.py            17/17 checks passing
+verify.py              24/24 verification checks passing
 planner.py             implemented, tested
 ARCHITECTURE.md        full specification
 WALKTHROUGH.md         guided tour of the whole system

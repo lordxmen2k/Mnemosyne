@@ -330,16 +330,23 @@ the distribution [19].
 query
   -> intent router (chitchat | recall | topic | new request | out of scope)
   -> hybrid retrieval
-       FTS5 BM25 over question_fts and unit_fts
-       vector similarity over question-form embeddings (or unit embeddings)
+       vector similarity over question-form embeddings (the retrieval surface)
+       FTS5 BM25 over the question forms, as a tie-breaker
        one-hop graph expansion over unit_link
        validity filter: valid_from <= now AND (valid_to IS NULL OR valid_to > now)
        consent filter
-       personal prior applied multiplicatively
      fixed budget, default 1.5k-2k tokens
   -> compose answer, cite unit ids and source refs
   -> abstain if retrieval confidence is below threshold
 ```
+
+The keyword channel searches the FORMS, not the content, and that is
+deliberate. A terse fact's own wording is not the text a user queries with, and
+matching content hands the answer to whichever document happens to share the
+query's vocabulary: a user's own roast setting loses to a web page about cakes
+that happens to contain the words oven, preheat and temperature. The store
+therefore keeps no content keyword index at all. The only keyword index is
+over the question forms.
 
 Both channels are served identically. A conversational question and a topic
 question draw the same budget and the same citation discipline. The adapter

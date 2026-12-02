@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-End-to-end check of the embedded memory store.
+End-to-end check of the memory store and the read path that ships.
 
-The scenario is the one that matters for this system: a terse fact extracted
-from a conversation ("220C; fan off; 25 min") must outrank a natural-language
-web document that shares vocabulary with the user's question, and a
-conversation correction must supersede the older fact without deleting it.
+Covers both channels (conversation and acquired topic knowledge), a
+conversation correction, the bi-temporal validity filter, the question-form
+retrieval surface, the keyword channel, and the integrity guards.
 
   python3 selftest.py
 """
@@ -13,12 +12,17 @@ conversation correction must supersede the older fact without deleting it.
 import os
 import sys
 import tempfile
-from datetime import datetime, timedelta
 
-from store import MemoryStore, utcnow
+from pipeline import Assistant, Config, retrieve_candidates, select_units
+from store import HashingEmbedder, MemoryStore, utcnow
 
 PASS, FAIL = "PASS", "FAIL"
 results = []
+
+T0 = "2026-01-01T00:00:00+00:00"
+T1 = "2026-06-01T00:00:00+00:00"
+TMID = "2026-03-01T00:00:00+00:00"
+USER = "u1"
 
 
 def check(name, ok, detail=""):
@@ -26,116 +30,169 @@ def check(name, ok, detail=""):
     return ok
 
 
-T0 = "2026-01-01T00:00:00+00:00"   # first oven fact
-T1 = "2026-06-01T00:00:00+00:00"   # correction
-TMID = "2026-03-01T00:00:00+00:00"  # strictly between
-
-
 def main():
-    tmpdir = tempfile.mkdtemp(prefix="memstore-")
-    path = os.path.join(tmpdir, "memory.db")
-    st = MemoryStore(path)
-    user = "u1"
+    tmp = tempfile.mkdtemp(prefix="memstore-")
+    path = os.path.join(tmp, "memory.db")
+    emb = HashingEmbedder(dim=512)
+    store = MemoryStore(path, embed_fn=emb)
+    cfg = Config()
 
-    # --- channel 1: a terse fact extracted from conversation ---------------
-    f1 = st.add_unit(
-        user_id=user, kind="fact", content="220C; fan off; 25 min",
+    # --- conversation channel ------------------------------------------------
+    f1 = store.add_unit(
+        user_id=USER, kind="fact", content="220C; fan off; 25 min",
         question_forms=["what temperature should the oven be",
-                        "how hot do I preheat for the roast",
-                        "what oven setting did she use"],
+                        "how hot do I preheat for the roast"],
         source_kind="conversation", source_ref="session-42:turn-11",
-        confidence=0.9, valid_from=T0)
+        source_trust=95, confidence=0.9, valid_from=T0)
 
-    # --- channel 2: acquired topic knowledge with natural wording ----------
-    d1 = st.add_unit(
-        user_id=user, kind="doc_chunk", scope="topic:cooking",
-        content="Always preheat the oven to 180C for cakes, then let it rest before slicing",
-        question_forms=["what temperature should I use for a cake",
-                        "how long do cakes need to cool"],
-        source_kind="web", source_ref="https://example.org/cake-oven",
+    f2 = store.add_unit(
+        user_id=USER, kind="fact", content="230C; fan off; 30 min",
+        question_forms=["what temperature should the oven be",
+                        "how hot do I preheat for the roast"],
+        source_kind="conversation", source_ref="session-44:turn-3",
+        source_trust=95, confidence=0.95, valid_from=T1)
+
+    # --- acquired channel ----------------------------------------------------
+    d1 = store.add_unit(
+        user_id=USER, kind="doc_chunk", scope="topic:cooking",
+        content="Rest a medium-rare roast for 10 minutes before slicing",
+        question_forms=["how long should the meat rest before slicing"],
+        source_kind="web", source_ref="https://example.org/rest",
         source_trust=80, confidence=0.8, valid_from=T0)
-    st.link(d1, f1, "elaborates")
+
+    # --- a unit that has no question forms: unreachable by construction -------
+    orphan = store.add_unit(
+        user_id=USER, kind="fact", content="the blue one",
+        source_kind="conversation", source_trust=95, confidence=0.9, valid_from=T0)
+
+    # --- another user's unit: must never leak ---------------------------------
+    other = store.add_unit(
+        user_id="u2", kind="fact", content="someone else's oven setting",
+        question_forms=["what temperature should the oven be"],
+        source_kind="conversation", source_trust=95, confidence=0.9, valid_from=T0)
+
+    # --- the correction -------------------------------------------------------
+    store.supersede(f1, f2, compound_content="220C; fan off; 25 min, until changed to 230C")
 
     q = "what temperature do I preheat the oven to"
 
-    # The naive surface: match the stored wording.
-    c_hits = st.search(q, user, k=5, target="content")
-    c_rank = next((i for i, h in enumerate(c_hits) if h.unit_id == f1), None)
-    c_top = c_hits[0].unit_id if c_hits else None
+    # 1. the question-form surface retrieves the terse fact
+    cands = retrieve_candidates(store, emb, q, USER)
+    got = [c["id"] for c in cands]
+    check("question-form surface retrieves the terse fact", f2 in got, f"candidates={[c[:8] for c in got]}")
 
-    # The designed surface: match the question the fact will be asked as.
-    q_hits = st.search(q, user, k=5, target="question")
-    q_rank = next((i for i, h in enumerate(q_hits) if h.unit_id == f1), None)
+    # 2. another user's unit never appears
+    check("another user's unit never appears", other not in got)
 
-    check("content surface ranks the web document first",
-          c_top == d1, f"top={c_top} doc={d1}")
-    check("content surface does NOT surface the personal fact first",
-          c_rank is None or c_rank > 0, f"rank of personal fact={c_rank}")
-    check("question-form surface ranks the personal fact first",
-          q_rank is not None and q_rank == 0,
-          f"rank={q_rank}; top={q_hits[0].unit_id if q_hits else None}")
+    # 3. the unit with no question forms is unreachable
+    check("a unit with no question forms is unreachable", orphan not in got)
+    s = store.stats(USER)
+    check("stats() reports units with no question forms", s["units_without_forms"] == 1,
+          f"units_without_forms={s['units_without_forms']}")
 
-    # --- acquired topic knowledge through the same path ---------------------
-    t_hits = st.search("how long should I let the cake cool", user, k=5,
-                       scope="topic:cooking")
-    check("acquired topic fact retrieved from the same store",
-          bool(t_hits) and t_hits[0].unit_id == d1,
-          f"top={t_hits[0].unit_id if t_hits else None} wanted={d1}")
+    # 4. the superseded fact is excluded from retrieval now
+    check("superseded fact excluded from retrieval", f1 not in got)
 
-    # --- supersession -------------------------------------------------------
-    f2 = st.add_unit(
-        user_id=user, kind="fact", content="230C; fan off; 30 min",
-        question_forms=["what temperature should the oven be",
-                        "how hot do I preheat for the roast",
-                        "what oven setting did she use"],
-        source_kind="conversation", source_ref="session-44:turn-3",
-        confidence=0.95, valid_from=T1)
-    st.supersede(f1, f2, compound_content="220C; fan off; 25 min, until changed to 230C")
+    # 5. but it is still retrievable at a timestamp before the correction
+    hist = retrieve_candidates(store, emb, q, USER, now=TMID)
+    check("superseded fact retrievable before the correction",
+          f1 in [c["id"] for c in hist])
 
-    now = utcnow()
-    after = st.search("what temperature should the oven be", user, k=5, now=now)
-    check("superseded fact excluded after the correction",
-          bool(after) and after[0].unit_id == f2 and all(h.unit_id != f1 for h in after),
-          f"top={after[0].unit_id if after else None}")
-
-    old_row = st.get(f1)
+    # 6. the old row is retained with a closed validity window
+    old = store.get(f1)
     check("superseded row retained with a closed validity window",
-          old_row is not None and old_row["valid_to"] == T1
-          and old_row["superseded_by"] == f2,
-          f"valid_to={old_row['valid_to'] if old_row else None} superseded_by={old_row['superseded_by'] if old_row else None}")
+          old is not None and old["valid_to"] == T1 and old["superseded_by"] == f2,
+          f"valid_to={old['valid_to'] if old else None}")
 
-    hist = st.search("what temperature should the oven be", user, k=5, now=TMID)
-    hist_ok = bool(hist) and any(h.unit_id == f1 for h in hist)
-    check("old fact retrievable at a timestamp before the correction", hist_ok,
-          f"hits={[h.unit_id for h in hist]}")
+    # 7. the keyword channel searches the QUESTION FORMS, not the content.
+    #    A word that appears in a stored fact's wording but in none of its
+    #    question forms ("medium") must not match, because content matching is
+    #    what hands the answer to whichever document shares the query's
+    #    vocabulary.
+    bm = store.bm25_form_ranks("meat", USER)
+    check("keyword channel ranks a unit by a form word", f2 in bm or d1 in bm,
+          f"ranks={[k[:8] for k in bm]}")
+    content_only = store.bm25_form_ranks("medium", USER)
+    check("keyword channel ignores content-only words", not content_only,
+          f"ranks={[k[:8] for k in content_only]}")
 
-    # --- hit accounting -----------------------------------------------------
-    st.hit_form(f2, "what temperature should the oven be")
-    forms = st.forms(f2)
-    check("question-form hit counts recorded",
-          bool(forms) and forms[0]["hit_count"] >= 1,
-          f"top form hit_count={forms[0]['hit_count'] if forms else None}")
+    # 8. probe forms live apart from question forms
+    store.add_probe(f2, "what temperature do I preheat the oven to")
+    forms = [r["form"] for r in store.forms(f2)]
+    probes = [r["form"] for r in store.probes()]
+    check("probe forms are stored apart from question forms",
+          "what temperature do I preheat the oven to" not in forms
+          and "what temperature do I preheat the oven to" in probes)
 
-    s = st.stats(user)
+    # 9. hit counts are recorded per form
+    store.hit_form(f2, "what temperature should the oven be")
+    fs = store.forms(f2)
+    check("question-form hit counts recorded", fs and fs[0]["hit_count"] >= 1,
+          f"hit_count={fs[0]['hit_count'] if fs else None}")
+
+    # 10. a backwards validity window is refused
+    bad = store.add_unit(
+        user_id=USER, kind="fact", content="older value",
+        question_forms=["what temperature should the oven be"],
+        source_kind="conversation", source_trust=95, confidence=0.9, valid_from=T0)
+    raised = False
+    try:
+        store.supersede(f2, bad)
+    except ValueError:
+        raised = True
+    check("supersede() refuses a backwards validity window", raised)
+
+    # 11. double supersession is refused
+    raised = False
+    try:
+        store.supersede(f1, f2)
+    except ValueError:
+        raised = True
+    check("supersede() refuses double supersession", raised)
+
+    # 12. a unit dated in the future is not live
+    future = store.add_unit(
+        user_id=USER, kind="fact", content="not yet true",
+        question_forms=["what is true next month"],
+        source_kind="conversation", source_trust=95, confidence=0.9,
+        valid_from="2099-01-01T00:00:00+00:00")
+    live = select_units(store, USER, ["user", "topic:cooking"], cfg)
+    check("a future-dated unit is not live", future not in [u["id"] for u in live])
+
+    # 13. a withdrawn unit is never served
+    withdrawn = store.add_unit(
+        user_id=USER, kind="fact", content="consent withdrawn",
+        question_forms=["what did you say about consent"],
+        source_kind="conversation", source_trust=95, confidence=0.9,
+        consent_state="denied", valid_from=T0)
+    w_cands = retrieve_candidates(store, emb, "what did you say about consent", USER)
+    check("a unit without consent is never served",
+          withdrawn not in [c["id"] for c in w_cands])
+
+    # 14. the read path answers the way the store says it should
+    assistant = Assistant(store, emb, USER, [], None, 0.0, cfg)
+    ans = assistant.answer("how long should the meat rest before slicing")
+    check("the read path answers from the store", ans == store.get(d1)["content"], f"got {ans!r}")
+
+    s = store.stats(USER)
+    store.close()
+    leftovers = [f for f in os.listdir(tmp) if f != "memory.db"]
+    check("the store closes into a single file", not leftovers, f"extra files={leftovers}")
+
     print()
     print("REPORT")
     print("-" * 78)
     print(f"database file       {path}")
-    print(f"units               {s['units']} (live {s['units_live']}, superseded {s['superseded']})")
+    print(f"units               {s['units']} (live {s['units_live']}, superseded {s['superseded']}, "
+          f"without forms {s['units_without_forms']})")
     print(f"question forms      {s['question_forms']}")
-    print(f"links               {s['links']}")
     print(f"file size           {s['bytes']/1024:.1f} KiB")
-    print()
-    print("query:", q)
-    print(f"  content surface     rank of personal fact = {c_rank}, top = {c_top}")
-    print(f"  question surface    rank of personal fact = {q_rank}")
     print()
     for name, status, detail in results:
         print(f"  [{status}] {name}" + (f"  ({detail})" if detail else ""))
     print("-" * 78)
     failed = [r for r in results if r[1] == FAIL]
     print(f"{len(results) - len(failed)}/{len(results)} checks passed")
-    st.close()
     return 1 if failed else 0
 
 
