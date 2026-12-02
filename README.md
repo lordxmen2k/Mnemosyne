@@ -13,6 +13,19 @@ weights without ever letting the model overwrite itself unchecked.
 
 ---
 
+## Files
+
+| file | what it is |
+|---|---|
+| `store.py` | the embedded memory store: units, prospective question forms, bi-temporal validity, links, provenance, probes, adapters, hybrid retrieval |
+| `pipeline.py` | the gated consolidation loop: selection, distillation, adapter training, five gates, promotion, lineage, rollback |
+| `example_gated_loop.py` | the whole system end to end, narrated stage by stage |
+| `selftest.py` | end-to-end check of both channels, supersession and the validity filter |
+| `planner.py` | feasibility calculator for a 12 GB card |
+| `ARCHITECTURE.md` | the full specification |
+| `WALKTHROUGH.md` | the guided tour, with every number produced by running the example |
+| `report.txt` | planner output as run |
+
 ## The problem
 
 A deployed assistant can hold a conversation and forget it. Put what the user
@@ -186,13 +199,33 @@ python3 planner.py --json
 
 ---
 
+## The gated loop
+
+`example_gated_loop.py` runs the whole thing and narrates it. The measured
+result on four held-out probes: the pre-consolidation model answers 3 of 4,
+the consolidated model answers 4 of 4, the consolidation rate is 1.000 against
+a 1.000 ceiling, and the general questions the store cannot answer are
+unchanged at 1.000. The one probe that changed is the one that matters: the
+floor answered with a poisoned low-trust page, the consolidated system
+answered with the trusted document, because it had only ever trained on
+trusted sources.
+
+A second run with a deliberately loosened filter is blocked by G4 (provenance)
+and G5 (poison screen), and the adapter that was already serving is left
+untouched. Fifteen checks pass, including a finite-difference check on the
+training gradient, because a silently wrong gradient trains an inverted model
+and still produces a plausible loss curve.
+
 ## Status
 
 ```
-store.py         implemented, tested
-selftest.py      8/8 checks passing
-planner.py       implemented, tested
-ARCHITECTURE.md  full specification
+store.py               implemented, tested
+pipeline.py            implemented, tested
+example_gated_loop.py  implemented, 15/15 checks passing
+selftest.py            8/8 checks passing
+planner.py             implemented, tested
+ARCHITECTURE.md        full specification
+WALKTHROUGH.md         guided tour of the whole system
 ```
 
 Apache-2.0. Copyright 2026 Tico Internet LLC.

@@ -130,6 +130,35 @@ create table adapter (
   created_at text not null default (datetime('now'))
 );
 
+-- Held-out evaluation set. Kept OUT of unit_question_form on purpose: a
+-- form that appears in training can never measure whether a consolidation
+-- worked.
+create table probe_suite (
+  id         text primary key,
+  unit_id    text not null references memory_unit(id) on delete cascade,
+  form       text not null,
+  kind       text not null default 'held_out',
+  created_at text not null default (datetime('now'))
+);
+
+create table probe_result (
+  id         text primary key,
+  run_id     text not null,
+  unit_id    text not null,
+  form       text not null,
+  correct    integer not null,
+  created_at text not null default (datetime('now'))
+);
+
+create table adapter_activation (
+  id          text primary key,
+  user_id     text not null,
+  scope       text not null,
+  adapter_id  text not null references adapter(id),
+  active      integer not null default 1,
+  created_at  text not null default (datetime('now'))
+);
+
 create virtual table unit_fts using fts5(
   unit_id UNINDEXED, content, keywords, tags, contextual_desc,
   tokenize='porter unicode61');
@@ -226,6 +255,28 @@ one-percent-filtered query, at 6.7x the latency, and that gap only matters at
 a scale this design does not target [25].
 
 ---
+
+### 3.5 The consolidation pipeline as implemented
+
+The loop in sections 4 to 7 is implemented in `pipeline.py` and exercised end to
+end by `example_gated_loop.py`, which is narrated in `WALKTHROUGH.md`. Three
+parts of it are miniature stand-ins for production, and they are labelled as
+such in the code:
+
+* the distiller is a deterministic template in place of the LLM synthesizer,
+  taking the same input and producing the same artifact;
+* the adapter is a low-rank projection of the frozen encoder in place of a
+  LoRA on a frozen LLM, trained by gradient descent with a stability anchor,
+  and it re-ranks retrieved candidates rather than generating text;
+* the encoder is a hashing trick, so it proves the plumbing and not the
+  semantics.
+
+The gates, the promotion rule, the lineage, the rollback and the failure path
+are the real ones. The measured run: floor 0.75, consolidated 1.00 on four
+held-out probes, consolidation rate 1.000, general probes 1.000 unchanged,
+all five gates passing, a promoted adapter with a dataset hash and a parent,
+and a second run with a loosened filter blocked by G4 and G5 with the active
+adapter left untouched.
 
 ## 4. Write path
 

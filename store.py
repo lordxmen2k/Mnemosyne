@@ -117,6 +117,34 @@ create table if not exists adapter (
   created_at   text not null default (datetime('now'))
 );
 
+-- Held-out evaluation set. Kept OUT of unit_question_form on purpose: a form
+-- that appears in training can never measure whether a consolidation worked.
+create table if not exists probe_suite (
+  id         text primary key,
+  unit_id    text not null references memory_unit(id) on delete cascade,
+  form       text not null,
+  kind       text not null default 'held_out',
+  created_at text not null default (datetime('now'))
+);
+
+create table if not exists probe_result (
+  id         text primary key,
+  run_id     text not null,
+  unit_id    text not null,
+  form       text not null,
+  correct    integer not null,
+  created_at text not null default (datetime('now'))
+);
+
+create table if not exists adapter_activation (
+  id          text primary key,
+  user_id     text not null,
+  scope       text not null,
+  adapter_id  text not null references adapter(id),
+  active      integer not null default 1,
+  created_at  text not null default (datetime('now'))
+);
+
 create virtual table if not exists unit_fts using fts5(
   unit_id UNINDEXED, content, keywords, tags, contextual_desc,
   tokenize='porter unicode61');
@@ -133,6 +161,22 @@ def utcnow() -> str:
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+# Common words carry no retrieval signal but dominate a hashed embedding: with
+# them left in, every question matches every stored question on "what" and
+# "the". They are dropped at embedding time only; the stored text is intact.
+# Changing this list changes every embedding, so an existing store has to be
+# re-embedded.
+STOPWORDS = frozenset("""
+i me my myself we our ours ourselves you your yours yourself yourselves
+he him his himself she her hers herself it its itself they them their theirs
+themselves what which who whom this that these those am is are was were be been
+being have has had having do does did doing a an the and but if or because as
+until while of at by for with about against between into through during before
+after above below to from up down in out on off over under again further then
+once here there when where why how all any both each few more most other some
+such no nor not only own same so than too very can will just don should now
+""".split())
+
 
 def tokenize(text: str) -> list[str]:
     return TOKEN_RE.findall(text.lower())
@@ -146,7 +190,7 @@ class HashingEmbedder:
         self.dim = dim
 
     def __call__(self, text: str) -> np.ndarray:
-        toks = tokenize(text)
+        toks = [t for t in tokenize(text) if t not in STOPWORDS]
         v = np.zeros(self.dim, dtype=np.float32)
         for tok in toks:
             h = hashlib.blake2b(tok.encode(), digest_size=8).digest()
@@ -423,6 +467,73 @@ class MemoryStore:
                            where u.user_id=?""", (user_id,)),
             "bytes": self.conn.execute("pragma page_count").fetchone()[0] * 4096,
         }
+
+    # ---------- probes, adapters, activations ----------
+    def add_probe(self, unit_id: str, form: str, kind: str = "held_out") -> None:
+        self.conn.execute(
+            "insert into probe_suite(id,unit_id,form,kind,created_at) values (?,?,?,?,?)",
+            (uuid.uuid4().hex, unit_id, form, kind, utcnow()))
+        self.conn.commit()
+
+    def probes(self, unit_id: str | None = None) -> list[sqlite3.Row]:
+        if unit_id is None:
+            return self.conn.execute(
+                "select * from probe_suite order by unit_id, form").fetchall()
+        return self.conn.execute(
+            "select * from probe_suite where unit_id=? order by form", (unit_id,)).fetchall()
+
+    def record_probe_result(self, run_id: str, unit_id: str, form: str, correct: int) -> None:
+        self.conn.execute(
+            "insert into probe_result(id,run_id,unit_id,form,correct,created_at) values (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, run_id, unit_id, form, correct, utcnow()))
+        self.conn.commit()
+
+    def last_passing_units(self) -> dict[str, float]:
+        """unit_id -> probe accuracy achieved by a PROMOTED run."""
+        rows = self.conn.execute(
+            """select r.unit_id as uid, avg(r.correct) as acc
+               from probe_result r join consolidation_run c on c.id = r.run_id
+               where c.promoted = 1 group by r.unit_id""").fetchall()
+        return {r["uid"]: r["acc"] for r in rows}
+
+    def register_adapter(self, path: str, base_model: str, dataset_hash: str,
+                         parent_id: str | None = None) -> str:
+        aid = uuid.uuid4().hex
+        self.conn.execute(
+            "insert into adapter(id,path,base_model,parent_id,dataset_hash,created_at) values (?,?,?,?,?,?)",
+            (aid, path, base_model, parent_id, dataset_hash, utcnow()))
+        self.conn.commit()
+        return aid
+
+    def set_run_adapter(self, run_id: str, adapter_id: str) -> None:
+        self.conn.execute("update consolidation_run set adapter_id=? where id=?", (adapter_id, run_id))
+        self.conn.commit()
+
+    def activate_adapter(self, user_id: str, scope: str, adapter_id: str) -> None:
+        self.conn.execute(
+            "update adapter_activation set active=0 where user_id=? and scope=?", (user_id, scope))
+        self.conn.execute(
+            "insert into adapter_activation(id,user_id,scope,adapter_id,active,created_at) values (?,?,?,?,1,?)",
+            (uuid.uuid4().hex, user_id, scope, adapter_id, utcnow()))
+        self.conn.commit()
+
+    def active_adapter(self, user_id: str, scope: str = "user") -> sqlite3.Row | None:
+        return self.conn.execute(
+            "select a.*, act.created_at as activated_at from adapter_activation act "
+            "join adapter a on a.id = act.adapter_id "
+            "where act.user_id=? and act.scope=? and act.active=1 "
+            "order by act.created_at desc limit 1", (user_id, scope)).fetchone()
+
+    def record_consolidation(self, run_id: str, scope: str, units_in: int, tokens_in: int,
+                             adapter_path: str | None, metrics: dict, gate_result: dict,
+                             promoted: bool) -> None:
+        self.conn.execute(
+            """insert or replace into consolidation_run
+               (id,adapter_id,scope,units_in,tokens_in,adapter_path,metrics,gate_result,promoted,created_at)
+               values (?,?,?,?,?,?,?,?,?,?)""",
+            (run_id, None, scope, units_in, tokens_in, adapter_path,
+             json.dumps(metrics), json.dumps(gate_result), 1 if promoted else 0, utcnow()))
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.commit()
