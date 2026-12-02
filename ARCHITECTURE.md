@@ -272,7 +272,9 @@ such in the code:
   semantics.
 
 The gates, the promotion rule, the lineage, the rollback and the failure path
-are the real ones. The measured run: floor 0.75, consolidated 1.00 on four
+are the real ones. `local_agent.py` puts the loop behind a conversational
+front end, and `train_adapter.py` is the production LoRA path that consumes
+the corpus a promotion writes. The measured run: floor 0.75, consolidated 1.00 on four
 held-out probes, consolidation rate 1.000, general probes 1.000 unchanged,
 all five gates passing, a promoted adapter with a dataset hash and a parent,
 and a second run with a loosened filter blocked by G4 and G5 with the active
@@ -311,7 +313,24 @@ or two iterations and no manual dataset curation [1]. Treat that as the
 reference for what a working acquisition loop returns, not as a promise for
 any domain.
 
-### 4.3 Reflection (nightly)
+### 4.3 Self-checks on the memory
+
+Two checks run against the store, because the two ways a memory dies quietly
+are both invisible until someone tries to use it:
+
+* **a form built only from filler words.** A question form always retrieves
+  its own unit, so asking the form cannot reveal that nobody would ever ask
+  it. What can be checked is whether the form says anything: "what did the
+  user say about that" is a form nobody will use, and it leaves a fact that
+  exists and cannot be found.
+* **a unit its own forms cannot retrieve.** The same failure measured from
+  the other side: if the retrieval floor rejects every form the unit carries,
+  the unit is unreachable.
+
+Both are reported by `unreachable_units()` and `misaligned_forms()`, and
+both are checked in `selftest.py`.
+
+### 4.4 Reflection (nightly)
 For each user and each active topic: distill turns and documents into candidate
 units, generate question forms, detect conflicts against existing units, write
 with validity windows, and mark eligible units for consolidation.

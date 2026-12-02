@@ -198,6 +198,39 @@ def main():
 
     print()
     print("=" * 78)
+    print("5. LOCAL AGENT")
+    print("=" * 78)
+    db = os.path.join(tmp, "agent.db")
+    rc, out = run(["local_agent.py", "chat", "--stub", "--db", db, "--once",
+                   "remember that I always roast at 230C with the fan off"])
+    check("the agent starts with an empty memory",
+          "do not have that in memory" in out, out.strip()[:60])
+    rc, out = run(["local_agent.py", "reflect", "--stub", "--db", db])
+    check("the nightly pass extracts a durable fact", "reflected 1 fact" in out,
+          out.strip().splitlines()[0][:60] if out.strip() else "")
+    rc, out = run(["local_agent.py", "chat", "--stub", "--db", db, "--once",
+                   "what temperature do I roast at"])
+    check("a later question recalls the fact", "230C" in out and "sources:" in out,
+          out.strip().splitlines()[-1][:60] if out.strip() else "")
+    rc, out = run(["local_agent.py", "chat", "--stub", "--db", db, "--once",
+                   "what is my wifi password"])
+    check("an unrelated question is not answered from memory",
+          "do not have that in memory" in out)
+    rc, out = run(["local_agent.py", "status", "--stub", "--db", db])
+    check("the agent reports its store", '"episodes"' in out)
+    rc, out = run(["local_agent.py", "consolidate", "--stub", "--db", db])
+    check("a consolidation that adds nothing is refused by the agent too",
+          "promoted=False" in out and "G1 consolidation rate" in out)
+    corpus = os.path.join(tmp, "corpus.jsonl")
+    with open(corpus, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"kind": "prospective", "question": "what temperature",
+                             "answer": "230C", "unit_id": "v-fact"}) + "\n")
+    rc, out = run(["train_adapter.py", "--corpus", corpus, "--inspect"])
+    check("the LoRA trainer reads a corpus without torch installed",
+          rc == 0 and "examples" in out, out.strip().splitlines()[0][:60] if out.strip() else "")
+
+    print()
+    print("=" * 78)
     print("4. REPOSITORY HYGIENE")
     print("=" * 78)
     tracked = subprocess.run(["git", "ls-files"], cwd=HERE,
@@ -221,7 +254,9 @@ def main():
     check("the documented file list matches what is on disk",
           all(f in tracked for f in ("store.py", "pipeline.py", "example_gated_loop.py",
                                      "selftest.py", "planner.py", "verify.py",
-                                     "ARCHITECTURE.md", "WALKTHROUGH.md", "README.md")))
+                                     "local_agent.py", "train_adapter.py",
+                                     "ARCHITECTURE.md", "WALKTHROUGH.md",
+                                     "README.md", "LOCAL.md")))
 
     print()
     print("=" * 78)

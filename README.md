@@ -23,6 +23,8 @@ weights without ever letting the model overwrite itself unchecked.
 | `selftest.py` | end-to-end check of the store and the read path: both channels, supersession, validity, provenance, guards |
 | `verify.py` | verification harness: runs every program, checks determinism, promotion isolation, rollback and repository hygiene |
 | `planner.py` | feasibility calculator for a 12 GB card |
+| `local_agent.py` | the conversational runner: short-term context plus long-term memory, over a local model endpoint |
+| `train_adapter.py` | the production LoRA path: fits an adapter on the corpus a consolidation produced |
 | `ARCHITECTURE.md` | the full specification |
 | `WALKTHROUGH.md` | the guided tour, with every number produced by running the example |
 | `report.txt` | planner output as run |
@@ -217,6 +219,23 @@ untouched. Fifteen checks pass, including a finite-difference check on the
 training gradient, because a silently wrong gradient trains an inverted model
 and still produces a plausible loss curve.
 
+## Running it locally
+
+    python3 local_agent.py chat --base-url http://127.0.0.1:8080/v1 --model Qwen3.1-4B
+
+One model server, one database file. Each turn retrieves from the store using
+the question-form surface, asks the model for an answer with citations, and
+writes the turn back as an episode. The nightly pass distils the day's
+conversations into durable facts with the questions each will be asked as, the
+consolidation gates and promotes them, and `train_adapter.py` fits a real LoRA
+on the corpus it produced.
+
+`LOCAL.md` has the whole setup: model choice, the llama.cpp and vLLM
+invocations, the nightly cycle, a cron entry, and the measured cost table.
+
+Without a model server, `--stub` runs the same wiring against a deterministic
+stand-in, which is how the local path is tested in CI.
+
 ## Verification
 
     python3 verify.py
@@ -231,8 +250,8 @@ The self-test covers the store and the read path directly, including the integri
 store.py               implemented, 17/17 self-test checks passing
 pipeline.py            implemented, covered by the self-test and the walkthrough
 example_gated_loop.py  implemented, 15/15 checks passing
-selftest.py            17/17 checks passing
-verify.py              24/24 verification checks passing
+selftest.py            19/19 checks passing
+verify.py              31/31 verification checks passing
 planner.py             implemented, tested
 ARCHITECTURE.md        full specification
 WALKTHROUGH.md         guided tour of the whole system

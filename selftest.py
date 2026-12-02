@@ -13,7 +13,8 @@ import os
 import sys
 import tempfile
 
-from pipeline import Assistant, Config, retrieve_candidates, select_units
+from pipeline import (Assistant, Config, misaligned_forms, retrieve_candidates,
+                      select_units, unreachable_units)
 from store import HashingEmbedder, MemoryStore, utcnow
 
 PASS, FAIL = "PASS", "FAIL"
@@ -168,6 +169,22 @@ def main():
     w_cands = retrieve_candidates(store, emb, "what did you say about consent", USER)
     check("a unit without consent is never served",
           withdrawn not in [c["id"] for c in w_cands])
+
+    # 13b. a form that is not about its fact is reported
+    skewed = store.add_unit(
+        user_id=USER, kind="fact", content="the user drinks oolong tea every morning",
+        question_forms=["what did the user mention on that", "anything else on that"],
+        source_kind="conversation", source_trust=95, confidence=0.9, valid_from=T0)
+    bad_forms = misaligned_forms(store, USER)
+    check("a form built only from filler words is reported",
+          any(b["id"] == skewed for b in bad_forms),
+          f"reported={[b['id'][:8] for b in bad_forms]}")
+
+    # 13c. a unit with no forms is reported as unreachable
+    dark = unreachable_units(store, emb, USER, cfg)
+    check("a unit with no question forms is reported as unreachable",
+          any(d["id"] == orphan for d in dark),
+          f"reported={[d['id'][:8] for d in dark]}")
 
     # 14. the read path answers the way the store says it should
     assistant = Assistant(store, emb, USER, [], None, 0.0, cfg)

@@ -150,6 +150,17 @@ create virtual table if not exists question_fts using fts5(
 """
 
 
+# Words that are grammatical rather than topical. They are dropped when a
+# question form is built around a fact, and they are ignored when deciding
+# whether a form is about the same thing as its fact.
+WEAK_WORDS = frozenset("""
+remember said say tell told think want need please always never really much
+many going something anything about because until while again further once
+that this there then than when where like some such only own same too
+user assistant mention talk know thing things stuff whatever really actually
+""".split())
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -406,6 +417,29 @@ class MemoryStore:
             (aid, path, base_model, parent_id, dataset_hash, utcnow()))
         self.conn.commit()
         return aid
+
+    def verified_origin(self, unit_id: str) -> bool:
+        """True if a unit can be traced to something that is not itself
+        model-generated.
+
+        A unit written by the reflection pass is an EXTRACTION from a raw
+        turn, not an invention, so it inherits the trust of that turn. A unit
+        with no such chain is the model talking, and the poison screen must
+        refuse it.
+        """
+        rows = self.conn.execute(
+            """select p.src_unit, p.role, u.source_kind
+               from unit_provenance p
+               left join memory_unit u on u.id = p.src_unit
+               where p.unit_id = ?""", (unit_id,)).fetchall()
+        for r in rows:
+            if r["role"] not in ("extracted_from", "human", "corroborates"):
+                continue
+            if not r["src_unit"]:
+                return True          # extracted from a raw source
+            if r["source_kind"] != "model":
+                return True          # traced to a non-model unit
+        return False
 
     def get_adapter_hash(self, adapter_id: str) -> str | None:
         row = self.conn.execute(

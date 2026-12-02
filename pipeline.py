@@ -33,7 +33,7 @@ from typing import Sequence
 
 import numpy as np
 
-from store import MemoryStore, tokenize, utcnow
+from store import MemoryStore, WEAK_WORDS, STOPWORDS, tokenize, utcnow
 
 
 @dataclass
@@ -551,17 +551,112 @@ def score_general(assistant: Assistant, general_probes) -> float:
 # ---------------------------------------------------------------------------
 # the loop
 # ---------------------------------------------------------------------------
+def holdout_probes(units: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Leave one question form out of every unit's training set and keep it as
+    a probe.
+
+    This is how the system gets an evaluation it did not train on, without
+    asking anyone to write a question by hand: the form is one the unit was
+    already going to be asked as, so the probe is realistic, and it is
+    excluded from the corpus, so it measures something.
+    """
+    train_units, probes = [], []
+    for u in units:
+        forms = list(u["forms"])
+        if len(forms) >= 2:
+            held = forms.pop()
+            probes.append({"unit_id": u["id"], "form": held})
+        train_units.append({**u, "forms": forms})
+    return train_units, probes
+
+
+def unreachable_units(store: MemoryStore, embedder, user_id: str,
+                        cfg: Config, now: str | None = None) -> list[dict]:
+    """Units that have question forms but cannot be retrieved by them.
+
+    Having a question form is not the same as being findable. A form built
+    around the wrong word, or a form whose embedding falls under the
+    retrieval floor, leaves a memory that exists and cannot be reached.
+    This is the check that catches it.
+    """
+    now = now or utcnow()
+    out = []
+    rows = store.conn.execute(
+        """select id, content from memory_unit
+           where user_id=? and (valid_to is null or valid_to > ?)""",
+        (user_id, now)).fetchall()
+    for r in rows:
+        forms = [f["form"] for f in store.forms(r["id"])]
+        if not forms:
+            out.append({"id": r["id"], "reason": "no question forms",
+                        "content": r["content"][:60]})
+            continue
+        best = 0.0
+        for form in forms:
+            cands = retrieve_candidates(store, embedder, form, user_id, now,
+                                        cfg.retrieval_k, cfg.retrieval_floor,
+                                        cfg.retrieval_relative)
+            for c in cands:
+                if c["id"] == r["id"]:
+                    best = max(best, c["similarity"])
+        if best < cfg.retrieval_floor:
+            out.append({"id": r["id"], "reason": f"own forms do not retrieve it "
+                                                    f"(best {best:.3f} < {cfg.retrieval_floor})",
+                        "content": r["content"][:60]})
+    return out
+
+
+def misaligned_forms(store: MemoryStore, user_id: str, now: str | None = None) -> list[dict]:
+    """Question forms that share no distinctive word with the fact they describe.
+
+    A form always retrieves its own unit, so "can this be found" cannot be
+    answered by asking the form itself. What CAN be answered is whether the
+    form says anything at all: a form built entirely from filler words ("what
+    did the user say about that") is a form nobody will ask, and it leaves a
+    memory that exists and cannot be reached.
+
+    Note what this does NOT flag. A terse fact ("220C; fan off; 25 min") and
+    a form about it ("what temperature should the oven be") share no word at
+    all, and that is correct: the form carries the subject the terse fact
+    dropped. Only a form with nothing but filler in it is a defect.
+    """
+    now = now or utcnow()
+    out = []
+    rows = store.conn.execute(
+        """select id, content from memory_unit
+           where user_id=? and (valid_to is null or valid_to > ?)""",
+        (user_id, now)).fetchall()
+    for r in rows:
+        content_tokens = {t for t in tokenize(r["content"])
+                          if t not in STOPWORDS and t not in WEAK_WORDS and len(t) > 2}
+        if not content_tokens:
+            continue
+        for f in store.forms(r["id"]):
+            form_tokens = {t for t in tokenize(f["form"])
+                           if t not in STOPWORDS and t not in WEAK_WORDS and len(t) > 2}
+            if not form_tokens:
+                out.append({"id": r["id"], "form": f["form"],
+                            "content": r["content"][:60]})
+    return out
+
+
 def run_consolidation(store: MemoryStore, *, user_id: str, scopes: Sequence[str],
                        cfg: Config, embedder, base_answers: Sequence[str], probes,
                        gold: dict, general_probes, distiller=None,
                        adapter_dir: str = "adapters", strict: bool = True,
-                       now: str | None = None) -> Outcome:
+                       holdout: bool = False, now: str | None = None) -> Outcome:
     """One sleep cycle: select, distil, fit, gate, and promote only if it passes."""
     distiller = distiller or TemplateDistiller()
     run_id = uuid.uuid4().hex
     now = now or utcnow()
 
     units = select_units(store, user_id, scopes, cfg, strict=strict, now=now)
+    if holdout:
+        train_units, held = holdout_probes(units)
+        for h in held:
+            store.add_probe(h["unit_id"], h["form"])
+        units = train_units
+        probes = list(probes) + held
     examples = distiller.synthesize(units)
     keys = KeySet(store, [u["id"] for u in units])
     adapter = ProjectionAdapter(embedder, cfg.dim, cfg.rank, cfg.lr, cfg.steps,
@@ -626,10 +721,10 @@ def run_consolidation(store: MemoryStore, *, user_id: str, scopes: Sequence[str]
             continue
         if r["source_trust"] < cfg.min_trust and r["corroborations"] < cfg.min_corroborations:
             poison.append(f"{e.unit_id[:8]}:trust {r['source_trust']}")
-        if r["source_kind"] == "model":
-            poison.append(f"{e.unit_id[:8]}:model-generated source without verification")
+        if r["source_kind"] == "model" and not store.verified_origin(e.unit_id):
+            poison.append(f"{e.unit_id[:8]}:model-written with no verified origin")
     g5 = Gate("G5 poison screen", not poison,
-              "no example from an unverified source" if not poison else "; ".join(sorted(set(poison))))
+              "every model-written example traces to a raw source" if not poison else "; ".join(sorted(set(poison))))
 
     gates = [g1, g2, g3, g4, g5]
     promoted = all(g.passed for g in gates)
@@ -657,6 +752,11 @@ def run_consolidation(store: MemoryStore, *, user_id: str, scopes: Sequence[str]
         corpus = json.dumps([[e.kind, e.question, e.answer, e.unit_id] for e in examples],
                             sort_keys=True)
         digest = hashlib.sha256(corpus.encode()).hexdigest()
+        corpus_path = os.path.join(adapter_dir, f"corpus-{run_id[:8]}.jsonl")
+        with open(corpus_path, "w", encoding="utf-8") as fh:
+            for e in examples:
+                fh.write(json.dumps({"kind": e.kind, "question": e.question,
+                                     "answer": e.answer, "unit_id": e.unit_id}) + "\n")
         parent = store.active_adapter(user_id, scopes[0])
         adapter_id = store.register_adapter(adapter_path, "mnemosyne/projection-adapter", digest,
                                            parent_id=parent["id"] if parent else None)
