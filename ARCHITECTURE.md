@@ -1,9 +1,12 @@
 # Architecture: a self-updating, memory-bearing assistant on one 12 GB GPU
 
-One store serves conversational memory and web-acquired topic knowledge.
+One SQLite file serves conversational memory and web-acquired topic knowledge.
 The weights hold a derived copy. This document specifies the components, the
 data model, the training loop, the promotion gate, the schedules and the
 threat model.
+
+The store is implemented and tested in `store.py`, exercised end to end by
+`selftest.py`. The numbers come from `planner.py`.
 
 Every claim that justifies a design choice is cited in section 12.
 
@@ -13,8 +16,7 @@ Every claim that justifies a design choice is cited in section 12.
 
 Everything the user says and everything the system acquires enters through one
 write path into one store, and is served by one read path with one token
-budget. Adapters are a derived cache over the store, never the source of
-truth.
+budget. Adapters are a derived cache over the store, never the source of truth.
 
 Why this is the load-bearing decision, not a tidiness preference:
 
@@ -22,11 +24,11 @@ Why this is the load-bearing decision, not a tidiness preference:
   over can retain 1% on its original question keys while the same fact supplied
   in the prompt recovers to 77-80%. Batch distillation did not restore
   reachability (25% against 28%, within noise). The store is therefore the
-  only substrate that can be counted on for recall [43].
+  only substrate that can be counted on for recall [4].
 * If conversational facts and acquired facts live in separate substrates, they
   need separate evaluation suites, separate retrieval paths and separate
   deletion paths. One substrate means one probe suite covers both, which is
-  what makes the loop affordable to operate [12].
+  what makes the loop affordable to operate [7].
 
 ---
 
@@ -38,7 +40,7 @@ L6  evaluation        probe suite, forgetting suite, non-regression suite, poiso
 L5  consolidation     units -> training examples -> LoRA -> GATE -> promote
 L4  acquisition       curriculum -> crawl -> extract -> curate -> store   (topics only)
 L3  reflection        turns/docs -> memory units, question forms, conflicts
-L2  store             Postgres + pgvector + bi-temporal edges (authoritative)
+L2  store             one SQLite file: units, question forms, links, provenance (authoritative)
 L1  read path         query -> retrieve -> compose -> cite -> abstain
 L0  model             frozen base + swappable LoRA adapters
 ```
@@ -48,175 +50,182 @@ to L0. The store is the only component that must never be a derived artifact.
 
 ---
 
-## 3. Data model
+## 3. Data model and storage
 
-The store is the product. A memory unit is an atomic note with enriched
-attributes, prospective question forms and four timestamps.
+The store is a single SQLite file. No server, no extension, no daemon, no
+container: FTS5 for keyword search and numpy for exact vector similarity over
+stored embeddings. The whole system is a directory with a model checkpoint, a
+database file and a scheduler entry.
+
+### 3.1 Schema
+
+Implemented verbatim in `store.py`.
 
 ```sql
-create extension if not exists vector;
-
-create type unit_kind as enum
-  ('fact','procedure','preference','episode','doc_chunk','contradiction');
-create type source_kind as enum ('conversation','web','model','human');
-
 create table memory_unit (
-  id                uuid primary key default gen_random_uuid(),
-  user_id           uuid        not null,
-  scope             text        not null default 'user',   -- 'user' | 'topic:<slug>'
-  kind              unit_kind   not null,
-  content           text        not null,                  -- canonical statement
-  -- prospective query forms live in unit_question_form: own table, own
-  -- embeddings, own vector index. See section 3.2.
-  keywords          text[]      not null default '{}',
-  tags              text[]      not null default '{}',
-  contextual_desc   text,                                 -- enriched description
-  source_kind       source_kind not null,
-  source_ref        text,                                 -- session id or url
-  source_trust      int         not null default 50,      -- 0-100 trust tier
-  valid_from        timestamptz not null default now(),   -- event time
-  valid_to          timestamptz,                           -- event time
-  created_at        timestamptz not null default now(),   -- transaction time
-  expired_at        timestamptz,                           -- transaction time
-  superseded_by     uuid references memory_unit(id),
-  confidence        numeric(4,3) not null default 0.5,
-  corroborations    int         not null default 0,
-  sensitivity       text        not null default 'internal',
-  consent_state     text        not null default 'granted',
-  access_count      int         not null default 0,
-  last_accessed     timestamptz,
-  embedding         vector(1024)
+  id               text primary key,
+  user_id          text not null,
+  scope            text not null default 'user',   -- 'user' | 'topic:<slug>'
+  kind             text not null,                  -- fact|procedure|preference|episode|doc_chunk
+  content          text not null,                  -- canonical statement
+  keywords         text not null default '',
+  tags             text not null default '',
+  contextual_desc  text,
+  source_kind      text not null,                  -- conversation|web|model|human
+  source_ref       text,
+  source_trust     integer not null default 50,
+  valid_from       text not null,
+  valid_to         text,
+  created_at       text not null,
+  expired_at       text,
+  superseded_by    text references memory_unit(id),
+  confidence       real not null default 0.5,
+  corroborations   integer not null default 0,
+  sensitivity      text not null default 'internal',
+  consent_state    text not null default 'granted',
+  access_count     integer not null default 0,
+  last_accessed    text,
+  embedding        blob,
+  dim              integer not null default 0
 );
+create index idx_unit_user_scope on memory_unit(user_id, scope, valid_to);
 
-create index on memory_unit using hnsw (embedding vector_cosine_ops);
-create index on memory_unit (user_id, scope, valid_to);
-create index on memory_unit using gin (keywords);
-
--- The retrieval surface. A user query is matched against the QUESTION a fact
--- will be asked as, not against the fact's own wording, so these rows need
--- their own embeddings and their own vector index. Storing them as a JSONB
--- array on the unit would make them invisible to ANN search.
+-- The retrieval surface: the QUESTION a fact will be asked as, with its own
+-- embedding. A query is matched here, not against the fact's own wording.
 create table unit_question_form (
-  unit_id   uuid references memory_unit(id) on delete cascade,
+  unit_id   text not null references memory_unit(id) on delete cascade,
   form      text not null,
-  kind      text not null default 'paraphrase',   -- direct|first_person|implicit|counterfactual|paraphrase
-  embedding vector(1024),
-  hit_count int  not null default 0,              -- which phrasing actually surfaced the fact
+  kind      text not null default 'paraphrase',  -- direct|first_person|implicit|counterfactual
+  embedding blob,
+  dim       integer not null default 0,
+  hit_count integer not null default 0,          -- which phrasing actually surfaced the fact
   primary key (unit_id, form)
 );
-create index on unit_question_form using hnsw (embedding vector_cosine_ops);
-create index on unit_question_form (unit_id);
 
-create table unit_link (            -- Zettelkasten-style links for multi-hop
-  src        uuid references memory_unit(id) on delete cascade,
-  dst        uuid references memory_unit(id) on delete cascade,
-  relation   text,
-  created_at timestamptz default now(),
+create table unit_link (      -- Zettelkasten-style links for multi-hop
+  src text not null references memory_unit(id) on delete cascade,
+  dst text not null references memory_unit(id) on delete cascade,
+  relation text not null default 'related',
   primary key (src, dst, relation)
 );
 
-create table unit_provenance (      -- chain of source units behind a fact
-  unit_id  uuid references memory_unit(id) on delete cascade,
-  src_unit uuid references memory_unit(id) on delete cascade,
-  role     text,                     -- 'extracted_from' | 'corroborates' | 'supersedes'
-  primary key (unit_id, src_unit, role)
+create table unit_provenance ( -- chain of sources behind a fact
+  unit_id  text not null references memory_unit(id) on delete cascade,
+  src_unit text not null default '',
+  role     text not null,
+  ref      text not null default '',
+  primary key (unit_id, src_unit, role, ref)
 );
 
 create table consolidation_run (
-  id            uuid primary key default gen_random_uuid(),
-  adapter_id    uuid,
-  scope         text not null,
-  units_in      int not null,
-  tokens_in     bigint not null,
-  adapter_path  text,
-  metrics       jsonb,
-  gate_result   jsonb,
-  promoted      boolean not null default false,
-  created_at    timestamptz default now()
+  id text primary key, adapter_id text, scope text not null,
+  units_in integer not null, tokens_in integer not null, adapter_path text,
+  metrics text, gate_result text, promoted integer not null default 0,
+  created_at text not null default (datetime('now'))
 );
 
 create table adapter (
-  id           uuid primary key default gen_random_uuid(),
-  path         text not null,
-  base_model   text not null,
-  parent_id    uuid references adapter(id),
-  dataset_hash text not null,
-  created_at   timestamptz default now()
+  id text primary key, path text not null, base_model text not null,
+  parent_id text references adapter(id), dataset_hash text not null,
+  created_at text not null default (datetime('now'))
 );
+
+create virtual table unit_fts using fts5(
+  unit_id UNINDEXED, content, keywords, tags, contextual_desc,
+  tokenize='porter unicode61');
+
+create virtual table question_fts using fts5(
+  unit_id UNINDEXED, form, tokenize='porter unicode61');
 ```
 
 Four timestamps are the bi-temporal model: `valid_from`/`valid_to` record when
 the fact was true in the world, `created_at`/`expired_at` record when the
-system learned and unlearned it [11]. Facts are invalidated, never deleted,
-and an invalidated unit's `content` is rewritten into the compound form
-("Maria used to work as a junior manager, until her promotion to a senior
-manager") [11].
+system learned and unlearned it [10]. Facts are invalidated, never deleted, and
+an invalidated unit's `content` is rewritten into the compound form
+("220C; fan off; 25 min, until changed to 230C") [10].
 
-### 3.1 The three fields that do the work
+### 3.2 The three fields that do the work
 
 **`unit_question_form` rows** are what make recall work. At write time the
-model generates the ways this fact will actually be asked: direct, first-person,
-implicit, counterfactual, paraphrase. These are embedded and indexed in their own
-table, and they are the training targets in section 6. LongMemEval's own analysis found that
-using extracted user facts as retrieval keys rather than raw memory values
-improves recall@k by 9.4% and downstream answer accuracy by 5.4% [38]. Cortex
-does the stronger version, generating prospective queries to anticipate how
-context will be used, and recovers 88.9% of the context-induced gain after 50
-sequential edits while retaining 99.8% of non-target performance [33].
+model generates the ways this fact will actually be asked: direct,
+first-person, implicit, counterfactual, paraphrase. These are embedded and
+indexed in their own table, and they are the training targets in section 6.
+LongMemEval's own analysis found that using extracted user facts as retrieval
+keys rather than raw memory values improves recall@k by 9.4% and downstream
+answer accuracy by 5.4% [13]. Cortex does the stronger version, generating
+prospective queries to anticipate how context will be used, and recovers 88.9%
+of the context-induced gain after 50 sequential edits while retaining 99.8% of
+non-target performance [11].
 
-**`contextual_desc` + `keywords` + `tags`** follow the A-Mem note format,
-and the embedding is computed over the content *plus* those enriched fields,
-not over the raw content alone [9]. Link generation (one-hop graph edges) is
-also A-Mem's, and it is what makes multi-hop questions answerable.
+They need their own table because they are a different kind of object from the
+fact: the fact is what is true, the question form is how it will be asked.
+Storing them as a JSONB column would put the retrieval surface outside the
+reach of vector search entirely.
+
+**`contextual_desc` + `keywords` + `tags` + one-hop links** follow the A-Mem
+note format, and the embedding is computed over content plus those enriched
+fields, not over the raw content alone [9]. Link generation is also A-Mem's,
+and it is what makes multi-hop questions answerable.
 
 **`valid_from`/`valid_to` + `superseded_by`** are how corrections are
-handled. A contradicting unit does not overwrite the old one. The old unit gets
-`expired_at` set and its `valid_to` closed at the new unit's `valid_from`,
-and both rows stay [11]. In the one independent reproduction that tested
+handled. A contradicting unit does not overwrite the old one: the old unit's
+validity window closes at the new unit's `valid_from`, its `expired_at` is
+set, and both rows stay [10]. In the one independent reproduction that tested
 revised facts, a simple `valid_from` column beat the learned method and cost
-less [3].
+less [36].
 
----
+### 3.3 Retrieval surface, ranking rules and the failures they prevent
 
-### 3.2 Storage operations
+Retrieval fuses two lists with reciprocal rank fusion: an FTS5 BM25 list over
+the question forms and the unit text, and a vector list over the same
+surfaces. Two rules were added after testing, and both exist because the
+obvious implementation was wrong.
 
-**Why Postgres and not a dedicated vector service.** The decisive property is
-that vectors and rows live in one database, so a vector query joins against
-your tables and runs in the same transaction [3]. The validity filter, the
-user scope, the consent check and the ANN search are one statement, with no
-window between "search" and "check permissions", and no second store to keep
-consistent.
+**A similarity floor on the vector list.** Without one, every unit in the
+user's scope receives a rank, so units sharing no vocabulary with the query
+still enter the results and dilute the ranking. The floor drops candidates
+below a minimum cosine similarity before ranking.
 
-**Filtered ANN recall is the thing to tune.** Every query here is filtered by
-user, scope and validity, which is exactly the case where approximate indexes
-lose recall. pgvector 0.8.0 added iterative index scans
-(`hnsw.iterative_scan`) to prevent over-filtering, and in a vendor
-comparison a query filtered to 1% of rows returned 0.924 recall for pgvector's
-HNSW against 0.981 for a dedicated managed engine [3]. Turn iterative scans on
-and measure recall on your own query mix; do not assume the default.
+**A multiplicative personal prior.** A user's own statement outranks a web page
+that happens to share vocabulary with the query. The prior multiplies the fused
+score by a small factor rather than adding to it: an additive bonus larger than
+a single rank-fusion contribution swamps the ranking signal instead of
+breaking a tie.
 
-**Index memory.** The HNSW index runs 1.2x to over 5x the raw dataset size,
-and a half-precision (`halfvec`) index is half that: 2.0 GB against 4.1 GB
-for one million 768-dimension vectors [3]. Index build needs
-`maintenance_work_mem`; past that point build throughput falls by more than
-10x [3].
+**The test that justifies both.** A terse fact extracted from a conversation
+("220C; fan off; 25 min") shares no vocabulary with the question the user will
+actually ask ("what temperature do I preheat the oven to"). A natural-language
+web document about oven temperatures shares plenty of vocabulary and wins the
+naive content-matching retrieval. On the question-form surface the personal
+fact wins instead. That inversion is the whole argument for the schema, and
+`selftest.py` asserts it on every run.
+
+### 3.4 Storage operations
 
 **Lock the embedding model early.** Both the unit embedding and the question
 form embedding depend on it. Changing embedding models means re-embedding the
 entire store and the entire question-form table, and the question forms are
 the retrieval surface, so this is the most expensive migration in the system.
 
-**The store is the single point of failure.** If it is lost, the memory is
-lost, even though the weights still contain facts that cannot be enumerated,
-audited or deleted. Back it up on the same schedule you back up user data.
+**The file is the single point of failure.** If it is lost, the memory is lost,
+even though the weights still contain facts that cannot be enumerated, audited
+or deleted. Back it up on the same schedule you back up user data. One file
+makes this trivial, which is the second benefit of the embedded choice.
 
-**Scaling down.** For a single-user or desktop deployment, the same logical
-schema on SQLite plus sqlite-vec plus FTS5 is strictly simpler and removes the
-server entirely. sqlite-vec does exact flat scans rather than an ANN graph, so
-query latency grows linearly with collection size, which is acceptable at
-personal scale [4]. Use a dedicated vector service only when you have passed
-the point where filtered HNSW recall or index memory becomes the binding
-constraint.
+**Timestamp resolution is one second.** Validity windows at second granularity
+are fine for human-scale facts and useless for sub-second ordering. If you need
+better, widen the timestamp format rather than the schema.
+
+**Scale-up path.** Exact numpy cosine over the user's scope is fine at tens of
+thousands of units and degrades linearly beyond that. When it becomes the
+binding constraint, the upgrade order is: sqlite-vec for an in-process ANN
+index, then LanceDB for a columnar engine, then Postgres plus pgvector when you
+need transactional joins across tenants [26]. Do not start above SQLite: a
+dedicated vector service gave 0.981 recall against pgvector's 0.924 on a
+one-percent-filtered query, at 6.7x the latency, and that gap only matters at
+a scale this design does not target [25].
+
+---
 
 ## 4. Write path
 
@@ -225,9 +234,8 @@ conversation and a topic crawl is `source_kind` and `scope`.
 
 ### 4.1 Conversation
 Turns stream in. At session end the buffer is emitted as an `episode` unit
-plus candidate facts. Raw turns are retained verbatim in an append-only
-record that consolidation never deletes; recall draws on facts *and* raw
-excerpts [14].
+plus candidate facts. Raw turns are retained verbatim in an append-only record
+that consolidation never deletes; recall draws on facts and raw excerpts [17].
 
 ### 4.2 Topic acquisition
 
@@ -239,7 +247,7 @@ This is the "Neo downloads the skill" step, and it is a published pipeline.
    restartable [1].
 2. **Research.** Search API plus fetch, with a per-source trust tier.
 3. **Extraction.** Main-content extraction with user-submitted comment
-   regions stripped, language and quality filters, dedupe [1][6].
+   regions stripped, language and quality filters, dedupe [1][21].
 4. **Curation.** Date extraction, contradiction checks against units already
    in the store, trust-tier weighting, corroboration counting, poison screen.
 5. **Emit.** `doc_chunk` units scoped to the topic, plus extracted facts
@@ -261,7 +269,7 @@ Eligibility: confidence above threshold, and either corroborated by two
 sources or from a source above the trust floor. Model-generated text is never
 eligible without a human or verified source behind it, because indiscriminate
 training on generated content causes irreversible degradation of the tails of
-the distribution [7].
+the distribution [19].
 
 ---
 
@@ -271,11 +279,12 @@ the distribution [7].
 query
   -> intent router (chitchat | recall | topic | new request | out of scope)
   -> hybrid retrieval
-       dense over content + question_forms + contextual_desc
-       keyword/BM25 over content + keywords + tags
+       FTS5 BM25 over question_fts and unit_fts
+       vector similarity over question-form embeddings (or unit embeddings)
        one-hop graph expansion over unit_link
-       validity filter: valid_to is null or > now
-       recency and access_count weighting
+       validity filter: valid_from <= now AND (valid_to IS NULL OR valid_to > now)
+       consent filter
+       personal prior applied multiplicatively
      fixed budget, default 1.5k-2k tokens
   -> compose answer, cite unit ids and source refs
   -> abstain if retrieval confidence is below threshold
@@ -287,7 +296,7 @@ supplies style and zero-marginal-cost availability; the store supplies the
 facts and the provenance. When they disagree, the store wins, because it is
 the copy with an audit trail and a deletion path.
 
-Abstention is a first-class output, scored separately by LongMemEval [38]: a
+Abstention is a first-class output, scored separately by LongMemEval [13]: a
 memory that never says "I don't have that" is worse than one that does,
 because a confabulated preference is indistinguishable from a remembered one
 to the user.
@@ -302,8 +311,8 @@ be gated.
 ### 6.1 Training example synthesis
 For each eligible unit, generate:
 * direct QA pairs (fact -> question -> answer)
-* **prospective-question pairs** (`unit.question_forms` -> answer): the load
-  bearing set, because it is what repairs question-keyed recall [33][38]
+* **prospective-question pairs** (`unit_question_form.form` -> answer): the
+  load-bearing set, because it is what repairs question-keyed recall [11][13]
 * paraphrase variants for surface robustness
 * for procedures, step derivations rather than single answers
 
@@ -318,15 +327,24 @@ checkpointing, 2-3 epochs, attention projections only. Measured cost on the
 | 1.7B | 60M | 6.89 | 6.9 GB |
 | 4B | 60M | 13.95 | 11.2 GB |
 
+Keep the base in bf16 and a 1.7B-4B model. NF4 takes a 9B base from
+"does not fit" to "fits with 3.5 GB spare", but 4-bit quantization degrades
+long-context retrieval specifically, and by more at small scale: BNB-nf4 lost up
+to 59% on OneRuler and over 15% on RULER for 8B-class models, while Qwen-2.5-7B
+lost 6.8% on average against 2.0% for the 32B [41]. FP8 is the safe speed lever
+if the card has the tensor cores, at 1.27x-1.55x over bf16 with no measurable
+degradation [23]. Do not quantize the adapter; it is about 6M parameters and
+the optimizer states stay fp32 regardless.
+
 An optional second stage applies preference optimisation to failed probes:
 preferred = the reference answer, rejected = the model's prior answer. This is
 ALAS stage 5 and it targets exactly the residual errors the first stage left
 [1].
 
 ### 6.3 The promotion gate
-No adapter is served until it passes. This is the step the sleep framework
-never performed, because it reported no with-context upper bound and therefore
-could not compute a consolidation rate at all [10].
+No adapter is served until it passes. This is the step the sleep framework never
+performed, because it reported no with-context upper bound and therefore could
+not compute a consolidation rate at all [6].
 
 * **G1 consolidation rate.** On held-out probe phrasings never used at write
   time, compare no-context accuracy after consolidation against the
@@ -334,9 +352,11 @@ could not compute a consolidation rate at all [10].
   threshold (start at 0.6 of the floor-to-ceiling gap).
 * **G2 forgetting.** Re-probe every unit that previously passed. Any unit that
   falls below its threshold blocks promotion. Forgetting is an access
-  property, so this must be measured per unit, not in aggregate [43].
+  property, so this must be measured per unit, not in aggregate [4].
 * **G3 non-regression.** Fixed general-capability suite plus the topic suites
-  of other adapters. Drops beyond tolerance block promotion.
+  of other adapters. Drops beyond tolerance block promotion. Drift
+  diagnostics exist for this: centered kernel alignment, routing gate drift for
+  sparse MoE, semantic output drift for closed models [31].
 * **G4 provenance.** Every training example resolves to a unit id and a source.
   An example without a source is a build failure, not a warning.
 * **G5 poison.** No example derives from a below-floor trust source without
@@ -362,7 +382,7 @@ Nightly consolidation across 1,000 users costs about 0.04 GPU-hours, because
 the expensive part is the reflection pass and the acquisition crawl, not the
 adapter fit. Store growth is about 26 GB per year for 1,000 users at three
 1,500-token sessions per day, roughly 27 MB per user per year. Both figures
-come from section 11.
+come from section 10.
 
 ---
 
@@ -375,11 +395,11 @@ this is measured, not speculative.
   backdoor in an agent that survives an otherwise clean SFT, DPO and RLVR
   pipeline. At a 0.0005% rate (2,500 documents in a 100B-token corpus) the
   backdoor is weakened but still fires on 1.4% of prompts in a single-seed 4B
-  run. Attack success rises monotonically with model scale [5].
+  run. Attack success rises monotonically with model scale [20].
 * Public comment sections are a viable injection channel into web-scale
   crawls. An estimated 0.15% inclusion probability over Common Crawl can
   affect more documents than the entire Wikipedia slice of Dolma 3 (0.067%)
-  [6].
+  [21].
 
 Controls, in order of how much they buy:
 
@@ -389,16 +409,17 @@ Controls, in order of how much they buy:
 3. Temporal consistency checks: compare page snapshots across crawl epochs.
 4. Corroboration requirement for high-impact facts before consolidation
    eligibility.
-5. Never train on model-generated text without a verified source [7].
+5. Never train on model-generated text without a verified source [19].
 6. Deployment-time: sandbox tool execution, allow-list plus human confirmation
-   for high-risk actions, action classifiers before execution [5].
+   for high-risk actions, action classifiers before execution [20].
 
 Licensing: Common Crawl grants a limited licence for its service and crawled
 content, its crawler obeys robots.txt, and derived sets such as C4 carry
-ODC-BY plus the Common Crawl terms [8]. That licence does not settle whether
+ODC-BY plus the Common Crawl terms [22]. That licence does not settle whether
 training on a given crawled page is lawful in your jurisdiction, and the pages
-remain subject to their owners' rights [8]. A personal crawl of arbitrary recipe
-sites is your own exposure; a licensed or open corpus is the low-risk path.
+remain subject to their owners' rights [22]. A personal crawl of arbitrary
+recipe sites is your own exposure; a licensed or open corpus is the low-risk
+path.
 
 ---
 
@@ -406,20 +427,31 @@ sites is your own exposure; a licensed or open corpus is the low-risk path.
 
 | phase | deliverable | gate to the next phase |
 |---|---|---|
-| 0 | store + read path + conversation ingest, no weights touched | probe recall@k and answer accuracy on PersonaMem-v2 [36], LongMemEval [38], LoCoMo-Conv [40] |
+| 0 | store + read path + conversation ingest, no weights touched | probe recall@k and answer accuracy on PersonaMem-v2 [16], LongMemEval [13], LoCoMo-Conv [15] |
 | 1 | reflection, units, question forms, conflict resolution | recall@k gain over raw-history retrieval; revision correctness against valid_from |
 | 2 | consolidation + gate G1-G5 | consolidation rate above threshold; zero unit-level forgetting regressions |
-| 3 | topic acquisition loop | post-cutoff accuracy on a held-out topic, against ALAS-style baseline [1] |
+| 3 | topic acquisition loop | post-cutoff accuracy on a held-out topic, against an ALAS-style baseline [1] |
 | 4 | autonomous scheduling, preference stage, poison screening | cost per topic under budget; poison screen recall on a red-team set |
 
 Phase 0 is where most of the value lands and it is the cheapest. A system that
 only does phases 0 and 1 already answers conversational and topic questions
 from one store with citations, and the numbers show retrieval on a good store
-is around 92-94% on the standard benchmarks [22][23].
+is around 92-94% on the standard benchmarks [2][3].
 
 ---
 
-## 10. Hardware envelope
+## 10. Numbers used in the schedules
+
+* 1,000 users, 3 sessions per day, 1,500 tokens per session: 4.5M tokens
+  ingested per day.
+* Durable facts extracted per night: 360k tokens.
+* Nightly consolidation: 0.037 GPU-hours for all 1,000 users, one adapter.
+* Store growth: 26 GB per year for 1,000 users, 26.6 MB per user per year,
+  at 17 bytes per token for raw text plus fp16 embeddings.
+
+---
+
+## 11. Hardware envelope
 
 From `planner.py` (run locally, report committed in the repo):
 
@@ -439,60 +471,57 @@ From `planner.py` (run locally, report committed in the repo):
 
 Base model choice: a 0.8B-4B Apache-2.0 or fully-open model. SmolLM3-3B
 publishes its data and recipe, which matters if the point is reproducibility
-[2]; the Qwen3.5 0.8B-4B line is stronger per parameter [2].
+[24]; the Qwen3.5 0.8B-4B line is stronger per parameter [24].
 
----
-
-## 11. Numbers used in the schedules
-
-* 1,000 users, 3 sessions per day, 1,500 tokens per session: 4.5M tokens
-  ingested per day.
-* Durable facts extracted per night: 360k tokens.
-* Nightly consolidation: 0.037 GPU-hours for all 1,000 users, one adapter.
-* Store growth: 26 GB per year for 1,000 users, 26.6 MB per user per year,
-  at 17 bytes per token for raw text plus fp16 embeddings.
+The pretraining substrate for the architecture in the sleep framework is HOPE:
+self-modifying Titans plus a continuum memory system, trained from scratch at
+760M and 1.3B parameters on 30B and 100B tokens, with no official code release
+[32][33]. Nothing in this document requires it. Memory Layers are the
+lighter-weight alternative if you want extra parameter capacity in a frozen
+model without an MoE [27].
 
 ---
 
 ## 12. References
 
 1. Atreja, "ALAS: Autonomous Learning Agent for Self-Updating Language Models", arXiv 2508.15805. https://arxiv.org/html/2508.15805
-2. "Best Open-Source Small Language Models (SLMs) in 2026". https://www.bentoml.com/blog/the-best-open-source-small-language-models
-3. harishkotra, sleep-replication repository and results write-up. https://github.com/harishkotra/sleep-replication
-4. "Reglos: A Self-Evolving Personal Memory Agent with Recursive Self-Improvement", arXiv 2611.06049. https://arxiv.org/html/2611.06049v1
-5. "Agentic Backdoors via Pretraining Poisoning", arXiv 2610.37741. https://arxiv.org/pdf/2610.37741
-6. "Pretraining Data Can Be Poisoned through Computational Propaganda", arXiv 2607.15267. https://arxiv.org/html/2607.15267
-7. Shumailov, Shumaylov, Zhao, "AI models collapse when trained on recursively generated data", Nature 631, 755-759 (2024). https://www.nature.com/articles/s41586-024-07566-y
-8. "Common Crawl: What It Contains, License, Legal Status". https://datapacts.com/datasets/common-crawl/
+2. Mem0, "Memory Evaluation" documentation. https://docs.mem0.ai/core-concepts/memory-evaluation
+3. Particula Tech, "Mem0 vs Zep vs Letta vs Cognee: Which to Use in 2026". https://particula.tech/blog/agent-memory-frameworks-tested-mem0-zep-letta-cognee-2026
+4. O'Neill, "Can a Language Model Learn Facts Continually in Its Weights?", arXiv 2607.11020. https://arxiv.org/html/2607.11020v1
+5. Behrouz, Hashemi, Javanmard, Mirrokni, "Language Models Need Sleep: Learning to Self-Modify and Consolidate Memories", arXiv 2606.03979. https://arxiv.org/html/2606.03979
+6. "Language Models Need Sleep", ICLR 2026 submission PDF, OpenReview. https://openreview.net/pdf/05bbb74851e965f5199f45f83937d1c396f048c8.pdf
+7. "Self-Improvement of Large Language Models: A Technical Report", arXiv 2603.25681. https://arxiv.org/html/2603.25681v2
+8. Kim et al., "Why Does Self-Distillation (Sometimes) Degrade the Reasoning Capability of LLMs?", arXiv 2603.24472. https://arxiv.org/html/2603.24472v4
 9. Xu et al., "A-Mem: Agentic Memory for LLM Agents", arXiv 2502.12110. https://arxiv.org/html/2502.12110
-10. "Language Models Need Sleep", ICLR 2026 submission PDF, OpenReview. https://openreview.net/pdf/05bbb74851e965f5199f45f83937d1c396f048c8.pdf
-11. Rasmussen et al., "Zep: A Temporal Knowledge Graph Architecture for Agent Memory", arXiv 2501.13956. https://arxiv.org/html/2501.13956
-12. "Self-Improvement of Large Language Models: A Technical Report", arXiv 2603.25681. https://arxiv.org/html/2603.25681v2
-13. Dennis, Shabahang, Guo, Patil, "Beyond Inference-Only Deployment: Comparing Weight-Based Consolidation Against Cascading Compaction", arXiv 2605.24657. https://arxiv.org/html/2605.24657
-14. "Can an LLM dream? Testing the overfitted brain hypothesis on an agent with text memory", arXiv 2611.21648. https://arxiv.org/html/2611.21648v1
-15. Mem0, "Memory Evaluation" documentation. https://docs.mem0.ai/core-concepts/memory-evaluation
+10. Rasmussen et al., "Zep: A Temporal Knowledge Graph Architecture for Agent Memory", arXiv 2501.13956. https://arxiv.org/html/2501.13956
+11. Zhang et al., "Cortex: Consolidating Context into Parametric Memory", arXiv 2610.20399. https://arxiv.org/abs/2610.20399
+12. Dennis, Shabahang, Guo, Patil, "Beyond Inference-Only Deployment: Comparing Weight-Based Consolidation Against Cascading Compaction", arXiv 2605.24657. https://arxiv.org/html/2605.24657
+13. Wu et al., "LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory", arXiv 2410.10813. https://arxiv.org/html/2410.10813
+14. Maharana et al., "Evaluating Very Long-Term Conversational Memory of LLM Agents (LoCoMo)", arXiv 2402.17753. https://arxiv.org/html/2402.17753
+15. "When Users Don't Ask: Benchmarking Context-Driven Memory Retrieval in Conversational Agents (LoCoMo-Conv)", arXiv 2609.03467. https://arxiv.org/html/2609.03467
 16. "PersonaMem-v2: Towards Personalized Intelligence via Learning from User Interactions", arXiv 2512.06688. https://arxiv.org/html/2512.06688
-17. "Language Models Need Sleep: Learning to Self-Modify and Consolidate Memories", arXiv 2606.03979. https://arxiv.org/html/2606.03979
-18. "LLMQ: Efficient Lower-Precision Pretraining for Consumer GPUs", arXiv 2512.15306. https://arxiv.org/html/2512.15306v1
-19. "Do Language Models Need Sleep? Offline Recurrence for Improved Online Inference", arXiv 2605.26099. https://arxiv.org/html/2605.26099
-20. Kim et al., "Why Does Self-Distillation (Sometimes) Degrade the Reasoning Capability of LLMs?", arXiv 2603.24472. https://arxiv.org/html/2603.24472v4
-21. Zhang et al., "Cortex: Consolidating Context into Parametric Memory", arXiv 2610.20399. https://arxiv.org/abs/2610.20399
-22. mem0ai, memory-benchmarks evaluation suite repository. https://github.com/mem0ai/memory-benchmarks
-23. Particula Tech, "Mem0 vs Zep vs Letta vs Cognee: Which to Use in 2026". https://particula.tech/blog/agent-memory-frameworks-tested-mem0-zep-letta-cognee-2026
-24. Wu et al., "LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory", arXiv 2410.10813. https://arxiv.org/html/2410.10813
-25. Maharana et al., "Evaluating Very Long-Term Conversational Memory of LLM Agents (LoCoMo)", arXiv 2402.17753. https://arxiv.org/html/2402.17753
-26. "When Users Don't Ask: Benchmarking Context-Driven Memory Retrieval in Conversational Agents (LoCoMo-Conv)", arXiv 2609.03467. https://arxiv.org/html/2609.03467
-27. "Why Does Self-Distillation (Sometimes) Degrade the Reasoning Capability of LLMs?", arXiv 2603.24472. https://arxiv.org/html/2603.24472v4
-28. Behrouz, Hashemi, Javanmard, Mirrokni, "Language Models Need Sleep", arXiv 2606.03979. https://arxiv.org/html/2606.03979
-29. Behrouz et al., "Nested Learning", NeurIPS 2025 conference paper. https://papers.nips.cc/paper_files/paper/2025/file/4309616aaed8e848009bc4a7ef73b493-Paper-Conference.pdf
-30. Zhou et al., "Continual Learning in Transition", arXiv 2608.06216. https://arxiv.org/html/2608.06216
+17. "Reglos: A Self-Evolving Personal Memory Agent with Recursive Self-Improvement", arXiv 2611.06049. https://arxiv.org/html/2611.06049v1
+18. Zou, "Can an LLM dream? Testing the overfitted brain hypothesis on an agent with text memory", arXiv 2611.21648. https://arxiv.org/html/2611.21648v1
+19. Shumailov, Shumaylov, Zhao, "AI models collapse when trained on recursively generated data", Nature 631, 755-759 (2024). https://www.nature.com/articles/s41586-024-07566-y
+20. "Agentic Backdoors via Pretraining Poisoning", arXiv 2610.37741. https://arxiv.org/pdf/2610.37741
+21. "Pretraining Data Can Be Poisoned through Computational Propaganda", arXiv 2607.15267. https://arxiv.org/html/2607.15267
+22. "Common Crawl: What It Contains, License, Legal Status". https://datapacts.com/datasets/common-crawl/
+23. "LLMQ: Efficient Lower-Precision Pretraining for Consumer GPUs", arXiv 2512.15306. https://arxiv.org/html/2512.15306v1
+24. "Best Open-Source Small Language Models (SLMs) in 2026". https://www.bentoml.com/blog/the-best-open-source-small-language-models
+25. "Pinecone vs pgvector". https://www.pinecone.io/compare/pgvector/
+26. "Top 10 Self-Hosted Vector Databases (2026): Selection Guide and Sizing Math". https://awesomeosai.com/self-hosted/vector-databases
+27. Berges et al., "Memory Layers at Scale", arXiv 2412.09764. https://arxiv.org/html/2412.09764v2
+28. Fang et al., "AlphaEdit: Null-Space Constrained Model Editing", arXiv 2410.02355. https://arxiv.org/html/2410.02355v3
+29. "TamEdit: Trajectory-Aware Meta-Learning for Specificity-Preserving Continual Knowledge Editing", ACL 2026. https://aclanthology.org/2026.acl-long.979.pdf
+30. Feng et al., "AIMMerging: Adaptive Iterative Model Merging Using Training Trajectories for Language Model Continual Learning", EMNLP 2025. https://arxiv.org/html/2509.17348v1
 31. "Mechanistic Analysis of Catastrophic Forgetting in Large Language Models During Continual Fine-tuning", arXiv 2601.18699. https://arxiv.org/html/2601.18699
-32. "When Language Models Need Sleep: The Paper Is Real, ICLR Rejected It, and Two Outsiders Tried to Reproduce It". https://aniketkarneai.com/blog/2026-11-07-language-models-need-sleep-paper-evidence/
-33. "Surgical weight edits for continual knowledge: AlphaEdit", arXiv 2410.02355. https://arxiv.org/html/2410.02355v3
-34. "TamEdit: Trajectory-Aware Meta-Learning for Specificity-Preserving Continual Knowledge Editing", ACL 2026. https://aclanthology.org/2026.acl-long.979.pdf
-35. Feng et al., "AIMMerging: Adaptive Iterative Model Merging Using Training Trajectories for Language Model Continual Learning", EMNLP 2025. https://arxiv.org/html/2509.17348v1
-36. "PersonaMem-v2", arXiv 2512.06688. https://arxiv.org/html/2512.06688
-37. "Memory Layers at Scale", arXiv 2412.09764. https://arxiv.org/html/2412.09764v2
-38. "LongMemEval", arXiv 2410.10813. https://arxiv.org/html/2410.10813
-39. "Memorizing Who, Knowing How: Benchmarking Personal and Procedural Memory", arXiv 2610.20022. https://arxiv.org/html/2610.20022
-40. "LoCoMo-Conv", arXiv 2609.03467. https://arxiv.org/html/2609.03467
+32. Behrouz et al., "Nested Learning", NeurIPS 2025 conference paper. https://papers.nips.cc/paper_files/paper/2025/file/4309616aaed8e848009bc4a7ef73b493-Paper-Conference.pdf
+33. smallhours19, "HOPE: Nested Learning in PyTorch" unofficial re-implementation. https://github.com/smallhours19/nested-learning-hope
+34. "Continual Learning in Transition", arXiv 2608.06216. https://arxiv.org/html/2608.06216
+35. "Memorizing Who, Knowing How: Benchmarking Personal and Procedural Memory", arXiv 2610.20022. https://arxiv.org/html/2610.20022
+36. harishkotra, sleep-replication repository and results write-up. https://github.com/harishkotra/sleep-replication
+37. mem0ai, memory-benchmarks evaluation suite repository. https://github.com/mem0ai/memory-benchmarks
+38. "Do Language Models Need Sleep? Offline Recurrence for Improved Online Inference", arXiv 2605.26099. https://arxiv.org/html/2605.26099
+39. "SLoRA: Balancing Plasticity and Forgetting in Large Language Models for Continual Learning", ACL 2026. https://aclanthology.org/2026.acl-long.247.pdf
+40. Dettmers et al., "QLoRA: Efficient Finetuning of Quantized LLMs", arXiv 2305.14314. https://arxiv.org/html/2305.14314
+41. "Does quantization affect models' performance on long-context tasks?", arXiv 2505.20276. https://arxiv.org/html/2505.20276
