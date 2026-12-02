@@ -332,6 +332,15 @@ class ProjectionAdapter:
         return path
 
     @staticmethod
+    def identity(embedder, dim: int = 512, rank: int = 16) -> "ProjectionAdapter":
+        """An UNTRAINED adapter: P = I. Used as the control that shows whether
+        the training contributed anything or the scoring surface did."""
+        a = ProjectionAdapter(embedder, dim=dim, rank=rank)
+        a.Ap = np.zeros((rank, dim), dtype=np.float64)
+        a.Bp = np.zeros((dim, rank), dtype=np.float64)
+        return a
+
+    @staticmethod
     def load(path: str, embedder, dim: int) -> "ProjectionAdapter":
         z = np.load(path)
         a = ProjectionAdapter(embedder, dim=dim)

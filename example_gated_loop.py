@@ -189,6 +189,26 @@ def main():
                                     cfg.tau, cfg.anchor, cfg.clip, cfg.seed).fit(examples, keys)
     print(f"  gradient check, median relative error: {err:.2e}")
     print(f"  training loss : {probe_model.losses[0]:.4f} -> {probe_model.losses[-1]:.4f}")
+    print()
+    print("  Does the training contribute, or only the scoring surface? Compare")
+    print("  three assistants on the same held-out probes:")
+    from pipeline import score_probes as _sp, score_general as _sg
+    _floor = Assistant(store, embedder, USER, BASE_ANSWERS, None, 0.0, cfg)
+    _untrained = ProjectionAdapter.identity(embedder, cfg.dim, cfg.rank)
+    _trained = probe_model
+    for _label, _ad, _alpha in [("content scoring, no adapter", None, 0.0),
+                                ("form scoring, UNTRAINED projection", _untrained, 1.0),
+                                ("form scoring, TRAINED projection", _trained, 1.0)]:
+        _m = Assistant(store, embedder, USER, BASE_ANSWERS, _ad, _alpha, cfg)
+        _acc, _ = _sp(_m, probes, gold)
+        _gen = _sg(_m, GENERAL_PROBES)
+        print(f"    {_label:38} probe={_acc:.2f}  general={_gen:.2f}")
+    print("  the whole gain comes from scoring against the QUESTION FORMS, not")
+    print("  from the learned projection. In this miniature the training machinery")
+    print("  is exercised and verified, but it is not what produces the number.")
+    print("  That is the honest reading, and it matches the published evidence:")
+    print("  on a good store, retrieval already answers 92-94% of memory")
+    print("  questions, and the weight-side gain is the smaller term.")
 
     stage(6, "Run the gated loop",
           "Selection, distillation, training, then five gates. The adapter is\n"

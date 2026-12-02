@@ -119,6 +119,32 @@ model whose answers were inverted, with a loss curve that looked fine,
 because the analytic gradient had the wrong sign. A finite-difference check
 found it in one run. The check is now part of every execution.
 
+## Stage 5b: What the training actually contributed
+
+This is the uncomfortable control, and it belongs in the walkthrough rather than
+in a footnote. Three assistants, same held-out probes:
+
+| assistant | probe accuracy | general |
+|---|---|---|
+| content scoring, no adapter (the floor) | 0.75 | 1.00 |
+| form scoring, UNTRAINED projection (P = I) | 1.00 | 1.00 |
+| form scoring, TRAINED projection | 1.00 | 1.00 |
+
+**The entire gain comes from scoring against the question forms, not from the
+learned projection.** The trained projection does move the query, so it is not
+a no-op, but on this probe set it adds nothing measurable on top of an
+untrained one.
+
+The training machinery is real: the gradient is verified against a finite
+difference, the loss falls, the promotion is gated on the result. But in this
+miniature it is not what produces the number, and saying otherwise would be
+the kind of flattering claim this project exists to avoid.
+
+It also matches the published evidence rather than contradicting it. On a good
+store, retrieval already answers 92 to 94 per cent of memory questions, and
+the weight-side term is the smaller one. The question-form surface is doing
+the work here for the same reason it does there.
+
 ## Stage 6: Run the gated loop
 
 Selection, distillation, training, then five gates:
