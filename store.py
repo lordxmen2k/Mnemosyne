@@ -137,6 +137,18 @@ create table if not exists probe_result (
   created_at text not null default (datetime('now'))
 );
 
+-- Hard deletion leaves a tombstone: what was deleted, when, why, and a hash of
+-- the content. The content itself is NOT kept, so the audit trail cannot leak
+-- the thing the user asked to forget.
+create table if not exists tombstone (
+  id           text primary key,
+  unit_id      text not null,
+  user_id      text not null,
+  reason       text,
+  content_hash text,
+  deleted_at   text not null default (datetime('now'))
+);
+
 create table if not exists adapter_activation (
   id          text primary key,
   user_id     text not null,
@@ -405,6 +417,7 @@ class MemoryStore:
                                 (user_id,)),
             "superseded": q("""select count(*) from memory_unit where user_id=? and superseded_by is not null""",
                              (user_id,)),
+            "tombstoned": q("select count(*) from tombstone where user_id=?", (user_id,)),
             "units_without_forms": q(
                 """select count(*) from memory_unit u where u.user_id=?
                    and not exists (select 1 from unit_question_form f where f.unit_id=u.id)""",
@@ -473,6 +486,58 @@ class MemoryStore:
             if r["source_kind"] != "model":
                 return True          # traced to a non-model unit
         return False
+
+    def find_units(self, user_id: str, text: str) -> list:
+        """Units whose content or question forms contain this text."""
+        pat = f"%{text}%"
+        rows = self.conn.execute(
+            """select distinct u.id as id, u.content as content from memory_unit u
+               left join unit_question_form f on f.unit_id = u.id
+               where u.user_id=? and (u.content like ? or f.form like ?)
+               order by u.created_at""", (user_id, pat, pat)).fetchall()
+        return [{"id": r["id"], "content": r["content"]} for r in rows]
+
+    def forget(self, unit_id: str, reason: str = "user request") -> bool:
+        """Hard delete a unit, keeping only a tombstone for the audit trail.
+
+        Supersession is not erasure. An invalidated fact stays in the store
+        forever, and a fact that was trained into an adapter is still inside
+        that adapter. This removes the row, its question forms, its links, its
+        provenance and its probes, and records what happened and when.
+
+        The tombstone holds a hash of the content, not the content, so the
+        audit trail cannot leak what was asked to be forgotten. An adapter
+        trained on the forgotten unit still knows it: retrain or roll back the
+        adapter to complete the erasure.
+        """
+        row = self.conn.execute(
+            "select id, user_id, content from memory_unit where id=?", (unit_id,)).fetchone()
+        if row is None:
+            return False
+        self.conn.execute(
+            "insert into tombstone(id,unit_id,user_id,reason,content_hash,deleted_at) "
+            "values (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, unit_id, row["user_id"], reason,
+             hashlib.sha256(row["content"].encode()).hexdigest()[:16], utcnow()))
+        self.conn.execute("delete from unit_question_form where unit_id=?", (unit_id,))
+        self.conn.execute("delete from unit_provenance where unit_id=? or src_unit=?",
+                          (unit_id, unit_id))
+        self.conn.execute("delete from unit_link where src=? or dst=?", (unit_id, unit_id))
+        self.conn.execute("delete from probe_suite where unit_id=?", (unit_id,))
+        self.conn.execute("delete from probe_result where unit_id=?", (unit_id,))
+        self._fts_delete("question_fts", unit_id)
+        self.conn.execute("delete from memory_unit where id=?", (unit_id,))
+        self.conn.commit()
+        return True
+
+    def tombstones(self, user_id: str | None = None) -> list:
+        """The erasure audit trail. Content hashes, never content."""
+        if user_id is None:
+            return self.conn.execute(
+                "select * from tombstone order by deleted_at").fetchall()
+        return self.conn.execute(
+            "select * from tombstone where user_id=? order by deleted_at",
+            (user_id,)).fetchall()
 
     def get_adapter_hash(self, adapter_id: str) -> str | None:
         row = self.conn.execute(

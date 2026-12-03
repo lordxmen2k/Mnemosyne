@@ -253,6 +253,20 @@ class MemoryAgent:
                 print(f"  {d['id'][:8]}  form={d['form']!r}  fact={d['content']!r}")
         return written
 
+    # ---- erasure -------------------------------------------------------------
+    def forget(self, text: str) -> list:
+        """Delete every unit that matches this text. Returns what was removed.
+
+        Erasure is complete in the store. It is NOT complete in an adapter that
+        was trained on the unit: the weights still hold it, and only a retrain
+        or a rollback removes it from there.
+        """
+        removed = []
+        for unit in self.store.find_units(self.user_id, text):
+            if self.store.forget(unit["id"], reason="user request"):
+                removed.append(unit["id"])
+        return removed
+
     # ---- consolidation -------------------------------------------------------
     def consolidate(self):
         gold = {r["id"]: r["content"] for r in self.store.conn.execute(
@@ -288,7 +302,7 @@ def build(args):
 def main():
     p = argparse.ArgumentParser(description="local conversational agent over the Mnemosyne store")
     p.add_argument("command", nargs="?", default="chat",
-                   choices=["chat", "reflect", "consolidate", "status"])
+                   choices=["chat", "reflect", "consolidate", "status", "forget"])
     p.add_argument("--db", default=DEFAULT_DB)
     p.add_argument("--user", default=DEFAULT_USER)
     p.add_argument("--base-url", default=os.environ.get("MNEMOSYNE_BASE_URL"))
@@ -310,6 +324,26 @@ def main():
         print(f"reflected {len(written)} fact(s) from the transcript")
         for uid in written:
             print(f"  {uid}: {agent.store.get(uid)['content']}")
+        return 0
+
+    if args.command == "forget":
+        if not args.once:
+            raise SystemExit("forget needs --once <text>")
+        matches = agent.store.find_units(agent.user_id, args.once)
+        if not matches:
+            print(f"nothing in the store matches {args.once!r}")
+            return 0
+        for m in matches:
+            print(f"  will delete {m['id'][:8]}  {m['content'][:60]}")
+        removed = agent.forget(args.once)
+        print(f"deleted {len(removed)} unit(s)")
+        for t in agent.store.tombstones(agent.user_id):
+            print(f"  tombstone {t['id'][:8]}  unit {t['unit_id'][:8]}  "
+                  f"hash {t['content_hash']}  {t['deleted_at']}")
+        if agent.store.active_adapter(agent.user_id, "user"):
+            print("NOTE: the active adapter was trained before this deletion and still")
+            print("      holds the forgotten content. Retrain or roll it back to")
+            print("      complete the erasure.")
         return 0
 
     if args.command == "consolidate":

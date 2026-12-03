@@ -281,6 +281,26 @@ a scale this design does not target [25].
 
 ---
 
+### 3.4b Erasure is not supersession
+
+Supersession closes a validity window and keeps the row. That is the right
+behaviour for a fact that changed, and the wrong behaviour for a fact the user
+asked to forget.
+
+The store therefore has two deletion paths, and they are not the same thing:
+
+| | supersede | forget |
+|---|---|---|
+| the fact | stays, with its window closed | the row, its question forms, its links, its provenance and its probes are removed |
+| the audit trail | the row is the audit trail | a tombstone records the id, the user, the reason, the time and a hash of the content |
+| the content | readable | gone; the tombstone holds a hash, not the text, so the audit trail cannot leak it |
+| the weights | unaffected | UNAFFECTED: an adapter trained on the forgotten unit still holds it, and only a retrain or a rollback removes it from there |
+
+That last row is the reason the gates exist and the reason erasure is a
+two-step operation: delete the row, then rebuild the adapter. A system that
+lets a model write its own weights needs a hard-delete path, because a
+superseded fact is history and a forgotten fact is not.
+
 ### 3.5 The consolidation pipeline as implemented
 
 The loop in sections 4 to 7 is implemented in `pipeline.py` and exercised end to

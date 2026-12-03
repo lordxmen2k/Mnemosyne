@@ -191,6 +191,27 @@ def main():
     ans = assistant.answer("how long should the meat rest before slicing")
     check("the read path answers from the store", ans == store.get(d1)["content"], f"got {ans!r}")
 
+    # 15. erasure: the unit, its forms and its retrievability are all gone
+    gone = store.add_unit(
+        user_id=USER, kind="fact", content="the user dislikes jazz",
+        question_forms=["does the user like jazz"],
+        source_kind="conversation", source_trust=95, confidence=0.9, valid_from=T0)
+    check("a unit is findable before it is forgotten",
+          gone in [c["id"] for c in retrieve_candidates(store, emb, "does the user like jazz", USER)])
+    ok = store.forget(gone, reason="user asked")
+    check("forget() reports that it deleted the unit", ok)
+    check("a forgotten unit is gone from the store", store.get(gone) is None)
+    check("a forgotten unit has no question forms left", not store.forms(gone))
+    check("a forgotten unit is no longer retrievable",
+          gone not in [c["id"] for c in
+                       retrieve_candidates(store, emb, "does the user like jazz", USER)])
+    trow = next((t for t in store.tombstones(USER) if t["unit_id"] == gone), None)
+    check("a tombstone records the erasure",
+          trow is not None and trow["reason"] == "user asked")
+    check("the tombstone keeps a hash and not the content",
+          trow is not None and bool(trow["content_hash"])
+          and "jazz" not in (trow["content_hash"] or ""))
+
     s = store.stats(USER)
     store.close()
     leftovers = [f for f in os.listdir(tmp) if f != "memory.db"]

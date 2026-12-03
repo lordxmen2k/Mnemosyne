@@ -212,6 +212,14 @@ def main():
                    "what temperature do I roast at"])
     check("a later question recalls the fact", "230C" in out and "sources:" in out,
           out.strip().splitlines()[-1][:60] if out.strip() else "")
+    rc, out = run(["local_agent.py", "forget", "--stub", "--db", db, "--once", "230C"])
+    check("the agent can forget a memory",
+          "deleted" in out and "tombstone" in out,
+          out.strip().splitlines()[0][:60] if out.strip() else "")
+    rc, out = run(["local_agent.py", "chat", "--stub", "--db", db, "--once",
+                   "what temperature do I roast at"])
+    check("a forgotten memory is not recalled", "do not have that in memory" in out,
+          out.strip().splitlines()[0][:60] if out.strip() else "")
     rc, out = run(["local_agent.py", "chat", "--stub", "--db", db, "--once",
                    "what is my wifi password"])
     check("an unrelated question is not answered from memory",
