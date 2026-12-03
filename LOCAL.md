@@ -137,3 +137,64 @@ is cook, and what it will not do is learn anything the corpus did not contain.
 The store is where the knowledge lives. The adapter is a compiled copy.
 
 Apache-2.0.
+
+
+---
+
+## Conversation-only deployment
+
+Two shapes. Neither trains a model to serve. Both are conversation-only: the
+acquisition path stays switched off.
+
+### Path A: a standalone assistant
+
+    git clone https://github.com/lordxmen2k/Mnemosyne
+    cd Mnemosyne
+
+    # 1. a model server (any OpenAI-compatible endpoint)
+    llama-server -m Qwen3.1-4B-Q4_K_M.gguf --port 8080 --ctx-size 8192
+
+    # 2. in another shell: talk to it
+    python3 local_agent.py chat --base-url http://127.0.0.1:8080/v1 --model Qwen3.1-4B
+
+    # 3. nightly: distil the day's conversations into durable facts
+    python3 local_agent.py reflect
+
+    # 4. watch the store
+    python3 local_agent.py status
+
+    # 5. if the user asks for something to be forgotten
+    python3 local_agent.py forget --once "the thing to forget"
+
+Schedule step 3 with cron:
+
+    17 3 * * *  cd /path/to/Mnemosyne && python3 local_agent.py reflect >> logs/reflect.log 2>&1
+
+Step 2 handles everything at query time: retrieve from the store, put the
+result in the prompt, answer with citations, write the turn back. Step 3 is one
+model call per transcript, and it is inference, not training. No GPU is needed
+for the memory system; only the model server has one.
+
+Leave the consolidation command off until the consolidation rate justifies it.
+It runs a nightly LoRA fit so the model can answer without retrieval, and it
+refuses to promote an adapter that does not clear the gate.
+
+### Path B: inside an application that already has a store
+
+If you already keep conversations in Postgres with your own embedding model,
+Mnemosyne is not a replacement. It is a set of contracts and a safety loop.
+
+| Mnemosyne piece | take it? | why |
+|---|---|---|
+| bi-temporal validity and supersession | already yours | invalidate, never delete; the old row stays for history |
+| reflection contract | yes | each durable fact carries a self-describing statement, a validity window, a source, and a provenance chain back to the transcript |
+| the consolidation rate | yes | the one number that tells you whether retrieval is good enough, and later whether weight consolidation earned its place |
+| the two memory self-checks | yes | a unit whose own question forms cannot retrieve it is a dead memory, and a question form built only from filler words is a question nobody will ask |
+| erasure | yes | a hard delete with a tombstone, because a superseded fact is history and a forgotten fact is not |
+| the consolidation loop and its five gates | when you want weight learning | the only part that needs a GPU |
+| the question-form retrieval surface | measure first | if your facts are written in the user's own words, the content embedding already matches and the extra surface only dilutes the candidate space |
+
+The reflection step is the one to add first, and it is one model call per
+transcript against the model you already run. It produces facts that are
+self-describing, so they index well by content, and it writes them with the
+provenance that the gates need later.

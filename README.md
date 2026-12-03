@@ -79,13 +79,15 @@ a deletion path.
 ## Quickstart
 
 ```bash
-python3 selftest.py     # 8 end-to-end checks, no model or network needed
+python3 selftest.py     # 26 end-to-end checks, no model or network needed
 ```
 
 ```python
-from store import MemoryStore
+from store import MemoryStore, HashingEmbedder
+from pipeline import retrieve_candidates
 
 st = MemoryStore("memory.db")
+emb = HashingEmbedder()
 uid = st.add_unit(
     user_id="u1",
     kind="fact",
@@ -95,8 +97,8 @@ uid = st.add_unit(
     source_kind="conversation",
     source_ref="session-42:turn-11",
 )
-for hit in st.search("what temperature do I preheat the oven to", "u1"):
-    print(round(hit.score, 4), hit.content)
+for hit in retrieve_candidates(st, emb, "what temperature do I preheat the oven to", "u1"):
+    print(round(hit["similarity"], 4), hit["content"])
 ```
 
 Swap in a real encoder with `MemoryStore("memory.db", embed_fn=my_encoder)`.
@@ -107,7 +109,7 @@ plumbing, not the semantics.
 
 ## The store
 
-One SQLite file. Six tables.
+One SQLite file. Ten tables, plus an FTS5 index over the question forms.
 
 | table | role |
 |---|---|
@@ -117,13 +119,24 @@ One SQLite file. Six tables.
 | `unit_provenance` | which source unit or document a fact came from |
 | `consolidation_run` | one row per consolidation, with metrics and the gate result |
 | `adapter` | versioned adapters with parent lineage and dataset hash |
+| `adapter_activation` | which adapter serves which scope, and since when |
+| `probe_suite` | the held-out probes a consolidation is measured against |
+| `probe_result` | one row per probe outcome, per consolidation run |
+| `tombstone` | the erasure audit trail: what was deleted, when, why, and a hash of the content |
 
 Four timestamps give bi-temporal validity: `valid_from`/`valid_to` for when the
 fact was true in the world, `created_at`/`expired_at` for when the system
-learned and unlearned it. Facts are invalidated, never deleted. A correction
-closes the old unit's validity window, links it forward and rewrites its text
-into the compound form ("220C; fan off; 25 min, until changed to 230C"). The old
-fact is still retrievable if you ask as of a time before the correction.
+learned and unlearned it. A fact that changed is invalidated, not deleted: a
+correction closes the old unit's validity window, links it forward and rewrites
+its text into the compound form ("220C; fan off; 25 min, until changed to 230C").
+The old fact is still retrievable if you ask as of a time before the correction.
+
+A fact the user asked to forget is the other case and gets the opposite
+treatment. `forget()` deletes the row, its question forms, its links, its
+provenance and its probes, and leaves a tombstone holding the id, the reason,
+the time and a hash of the content -- never the content. An adapter trained on
+the forgotten unit still holds it: only a retrain or a rollback removes it from
+the weights.
 
 ### Why question forms are their own table
 
@@ -237,6 +250,7 @@ and prints the numbers.
 ## Running it locally
 
     python3 local_agent.py chat --base-url http://127.0.0.1:8080/v1 --model Qwen3.1-4B
+    python3 local_agent.py forget --once "the thing to forget"
 
 One model server, one database file. Each turn retrieves from the store using
 the question-form surface, asks the model for an answer with citations, and
@@ -251,25 +265,35 @@ invocations, the nightly cycle, a cron entry, and the measured cost table.
 Without a model server, `--stub` runs the same wiring against a deterministic
 stand-in, which is how the local path is tested in CI.
 
+`forget` is the hard-delete path: it removes the unit and its forms from the
+store and leaves a tombstone with a hash and a timestamp. It cannot reach into
+an adapter that was trained on the forgotten unit, because the weights hold it
+too -- that needs a retrain or a rollback, and the command says so when an
+adapter is active.
+
 ## Verification
 
     python3 verify.py
 
-Twenty-four checks over the whole repository: every program runs and passes, two runs of the walkthrough produce byte-identical output, a consolidation that fixes a real failure is promoted, a consolidation that adds nothing is refused by G1, a loosened filter is blocked and leaves the serving adapter untouched, rollback returns to the parent, and the repository has no stray database or adapter artefacts.
+Thirty-seven checks over the whole repository: every program runs and passes, two runs of the walkthrough produce byte-identical output, a consolidation that fixes a real failure is promoted, a consolidation that adds nothing is refused by G1, a loosened filter is blocked and leaves the serving adapter untouched, rollback returns to the parent, a forgotten memory stops being recalled while its tombstone keeps only a hash, and the repository has no stray database or adapter artefacts.
 
 The self-test covers the store and the read path directly, including the integrity guards: a superseded unit is excluded from retrieval but still retrievable at a timestamp before the correction, a unit with no question forms is unreachable and reported, another user's unit never appears, a unit without consent is never served, a future-dated unit is not live, and supersede() refuses both a backwards validity window and double supersession.
 
 ## Status
 
 ```
-store.py               implemented, 17/17 self-test checks passing
+store.py               implemented: the store, the read path and the erasure path
 pipeline.py            implemented, covered by the self-test and the walkthrough
+local_agent.py         implemented: the conversational runner and the forget command
+train_adapter.py       implemented: the real LoRA path (torch, transformers, peft)
+bench_index.py         implemented: the content-vs-forms index benchmark
 example_gated_loop.py  implemented, 15/15 checks passing
-selftest.py            19/19 checks passing
-verify.py              35/35 verification checks passing
+selftest.py            26/26 checks passing
+verify.py              37/37 verification checks passing
 planner.py             implemented, tested
 ARCHITECTURE.md        full specification
 WALKTHROUGH.md         guided tour of the whole system
+LOCAL.md               the conversation-only runbook
 ```
 
 Apache-2.0. Copyright 2026 Tico Internet LLC.
